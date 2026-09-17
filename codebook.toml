@@ -7,4 +7,7 @@ words = [
     "rustfmt",
     "rustup",
 ]
-ignore_paths = ["flake.lock"]
+ignore_paths = [
+    "Cargo.lock",
+    "flake.lock",
+]
