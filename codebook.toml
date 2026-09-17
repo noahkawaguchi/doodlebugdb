@@ -1,0 +1,8 @@
+words = [
+    "clippy",
+    "direnv",
+    "doodlebugdb",
+    "nixpkgs",
+    "pkgs",
+    "rustfmt",
+]
