@@ -6,3 +6,4 @@ words = [
     "pkgs",
     "rustfmt",
 ]
+ignore_paths = ["flake.lock"]
