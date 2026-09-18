@@ -2,7 +2,7 @@ mod wal;
 
 use {
     std::{collections::BTreeMap, io, ops::Bound, path::Path},
-    wal::Wal,
+    wal::{Op, Wal},
 };
 
 /// An ordered key-value store, durable via a write-ahead log.
@@ -15,11 +15,36 @@ pub struct Store {
     wal: Wal,
 }
 
+/// A group of `put`/`delete` operations to be applied atomically via [`Store::write`]. Either
+/// every operation in the batch becomes durable and visible, or if the write errors, none of it
+/// does.
+#[derive(Default)]
+pub struct WriteBatch {
+    ops: Vec<Op>,
+}
+
+impl WriteBatch {
+    #[must_use]
+    pub fn new() -> Self { Self::default() }
+
+    #[must_use = "Consumes `self` and returns updated batch"]
+    pub fn put(mut self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Self {
+        self.ops.push(Op::Put(key.into(), value.into()));
+        self
+    }
+
+    #[must_use = "Consumes `self` and returns updated batch"]
+    pub fn delete(mut self, key: impl Into<Vec<u8>>) -> Self {
+        self.ops.push(Op::Delete(key.into()));
+        self
+    }
+}
+
 impl Store {
     /// # Errors
     ///
     /// Returns `Err` if the write-ahead log can't be opened or its contents can't be replayed (I/O
-    /// failure or corrupt/truncated data).
+    /// failure or corrupt data).
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let mut wal = Wal::open(path)?;
         let map = wal.replay()?;
@@ -30,11 +55,7 @@ impl Store {
     ///
     /// Returns `Err` if the write-ahead log append or its `fsync` fails.
     pub fn put(&mut self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> io::Result<()> {
-        let owned_key = key.into();
-        let owned_value = value.into();
-        self.wal.append_put(&owned_key, &owned_value)?;
-        let _previous = self.map.insert(owned_key, owned_value);
-        Ok(())
+        self.write(WriteBatch::new().put(key, value))
     }
 
     #[must_use]
@@ -44,8 +65,32 @@ impl Store {
     ///
     /// Returns `Err` if the write-ahead log append or its `fsync` fails.
     pub fn delete(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        self.wal.append_delete(key)?;
-        Ok(self.map.remove(key))
+        let previous = self.get(key).map(<[u8]>::to_vec);
+        self.write(WriteBatch::new().delete(key))?;
+        Ok(previous)
+    }
+
+    /// Applies every operation in `batch` as a single atomic, durable unit.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the write-ahead log append or its `fsync` fails. On error, none of the
+    /// batch's operations are applied.
+    pub fn write(&mut self, batch: WriteBatch) -> io::Result<()> {
+        if batch.ops.is_empty() {
+            return Ok(());
+        }
+
+        self.wal.append(&batch.ops)?;
+
+        for op in batch.ops {
+            match op {
+                Op::Put(key, value) => self.map.insert(key, value),
+                Op::Delete(key) => self.map.remove(&key),
+            };
+        }
+
+        Ok(())
     }
 
     /// Iterates over `[start, end)` in key order.
@@ -107,6 +152,25 @@ mod tests {
     }
 
     #[test]
+    fn write_applies_mixed_ops_in_one_batch() -> io::Result<()> {
+        let (_dir, mut store) = open_temp()?;
+
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.write(
+            WriteBatch::new()
+                .put(b"b", b"2")
+                .delete(b"a")
+                .put(b"c", b"3"),
+        )?;
+
+        assert_eq!(store.get(b"a"), None);
+        assert_eq!(store.get(b"b"), Some(b"2".as_slice()));
+        assert_eq!(store.get(b"c"), Some(b"3".as_slice()));
+
+        Ok(())
+    }
+
+    #[test]
     fn scan_is_ordered_and_half_open() -> io::Result<()> {
         let (_dir, mut store) = open_temp()?;
         store.put(b"c".to_vec(), b"3".to_vec())?;
@@ -142,12 +206,13 @@ mod tests {
         let mut store = Store::open(&path)?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.put(b"b".to_vec(), b"2".to_vec())?;
-        store.delete(b"a")?;
+        store.write(WriteBatch::new().put(b"c", b"3").delete(b"a"))?;
         drop(store);
 
         let reopened = Store::open(&path)?;
         assert_eq!(reopened.get(b"a"), None);
         assert_eq!(reopened.get(b"b"), Some(b"2".as_slice()));
+        assert_eq!(reopened.get(b"c"), Some(b"3".as_slice()));
 
         Ok(())
     }
