@@ -3,7 +3,8 @@ use {
     std::{
         fs::{self, File},
         io::{self, Cursor, Read as _, Write as _},
-        path::Path,
+        path::{Path, PathBuf},
+        slice,
     },
 };
 
@@ -18,6 +19,7 @@ const CHECKSUM_LEN: usize = size_of::<u32>();
 /// - `checksum` is the CRC-32C of every entry byte in the file
 #[cfg_attr(test, derive(Debug))]
 pub(crate) struct SsTable {
+    path: PathBuf,
     entries: Vec<Op>,
 }
 
@@ -50,7 +52,7 @@ impl SsTable {
     /// Returns `Err` if the file can't be read, is too short to contain a checksum, or its
     /// checksum doesn't match its contents.
     pub(crate) fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let bytes = fs::read(path)?;
+        let bytes = fs::read(&path)?;
 
         let payload_len = bytes.len().checked_sub(CHECKSUM_LEN).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "SSTable is too short to contain a checksum")
@@ -78,8 +80,12 @@ impl SsTable {
             ));
         }
 
-        Ok(Self { entries })
+        Ok(Self { path: path.as_ref().to_path_buf(), entries })
     }
+
+    /// The path this table was opened from, e.g. so a compaction can remove the file once its
+    /// entries have been folded into a new table.
+    pub(crate) fn path(&self) -> &Path { &self.path }
 
     /// Returns the entry for `key`, either a value or a tombstone, if this table contains one.
     #[must_use]
@@ -87,7 +93,8 @@ impl SsTable {
         self.entries.iter().find(|op| op.key() == key)
     }
 
-    /// Returns every entry (values and tombstones alike) in `[start, end)`, in key order.
+    /// Returns every entry (both values and tombstones) in `[start, end)` in key order (by
+    /// convention of having been written in key order).
     pub(crate) fn scan(&self, start: &[u8], end: &[u8]) -> impl Iterator<Item = &Op> {
         self.entries
             .iter()
@@ -96,12 +103,18 @@ impl SsTable {
     }
 }
 
+impl<'a> IntoIterator for &'a SsTable {
+    type Item = &'a Op;
+    type IntoIter = slice::Iter<'a, Op>;
+
+    /// Creates an iterator over every entry (both values and tombstones) in key order (by
+    /// convention of having been written in key order).
+    fn into_iter(self) -> Self::IntoIter { self.entries.iter() }
+}
+
 #[cfg(test)]
 mod tests {
-    use {
-        super::*,
-        std::{assert_matches, path::PathBuf},
-    };
+    use {super::*, std::assert_matches};
 
     fn temp_path() -> io::Result<(tempfile::TempDir, PathBuf)> {
         let dir = tempfile::tempdir()?;

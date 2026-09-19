@@ -7,7 +7,7 @@ use {
     sstable::SsTable,
     std::{
         collections::BTreeMap,
-        io,
+        fs, io,
         ops::Bound,
         path::{Path, PathBuf},
         sync::{PoisonError, RwLock},
@@ -59,6 +59,19 @@ impl Inner {
             })
             .and_then(Op::value)
             .map(<[_]>::to_vec)
+    }
+
+    /// Creates a path to use for the next flushed SSTable, then advances the ID counter.
+    fn next_sstable_path(&mut self) -> io::Result<PathBuf> {
+        let mut path = self.base_path.as_os_str().to_owned();
+        path.push(format!(".sst.{}", self.next_sstable_id));
+
+        self.next_sstable_id = self
+            .next_sstable_id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("SSTable ID counter overflowed"))?;
+
+        Ok(path.into())
     }
 }
 
@@ -219,28 +232,61 @@ impl Store {
         }
 
         let entries = inner.map.values().cloned().collect::<Vec<_>>();
-        let path = sstable_path(&inner.base_path, inner.next_sstable_id);
+        let path = inner.next_sstable_path()?;
 
         SsTable::write(&path, &entries)?;
-        let sstable = SsTable::open(&path)?;
-
-        inner.sstables.push(sstable);
+        inner.sstables.push(SsTable::open(&path)?);
         inner.map.clear();
-        inner.next_sstable_id = inner
-            .next_sstable_id
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("SSTable ID counter overflowed"))?;
         drop(inner);
 
         Ok(())
     }
-}
 
-/// A path for the `id`th flushed table, derived from the store's base path.
-fn sstable_path(base: &Path, id: usize) -> PathBuf {
-    let mut path = base.as_os_str().to_owned();
-    path.push(format!(".sst.{id}"));
-    PathBuf::from(path)
+    /// Merges every flushed table into one, dropping entries shadowed by a newer table and every
+    /// tombstone (since there is nothing left for a tombstone to shadow). Deletes the old table
+    /// files once the merged table has been written successfully. A no-op if there are no flushed
+    /// tables. The lock is held for the whole operation, so this blocks concurrent reads and writes
+    /// until it completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the merged table can't be written, if an old table's file can't be removed,
+    /// if the store has flushed more tables than a `usize` can count, or if the internal lock is
+    /// poisoned by a prior panic.
+    pub fn compact(&self) -> io::Result<()> {
+        let mut inner = self.inner.write().map_err(poisoned)?;
+
+        if inner.sstables.is_empty() {
+            return Ok(());
+        }
+
+        let merged = inner
+            .sstables
+            .iter()
+            .flat_map(IntoIterator::into_iter) // Merge all old SSTables
+            .map(|op| (op.key().to_vec(), op.clone()))
+            .collect::<BTreeMap<_, _>>() // Older ops with the same key are shadowed by newer ops
+            .into_values()
+            .filter(|op| matches!(op, Op::Put(..))) // No need to keep tombstone-only entries
+            .collect::<Vec<_>>();
+
+        let compacted = (!merged.is_empty())
+            .then(|| {
+                let path = inner.next_sstable_path()?;
+                SsTable::write(&path, &merged)?;
+                SsTable::open(&path)
+            })
+            .transpose()?;
+
+        for old in &inner.sstables {
+            fs::remove_file(old.path())?;
+        }
+
+        inner.sstables = compacted.into_iter().collect();
+        drop(inner);
+
+        Ok(())
+    }
 }
 
 fn poisoned<T>(_: PoisonError<T>) -> io::Error { io::Error::other("Lock poisoned") }
@@ -249,7 +295,7 @@ fn poisoned<T>(_: PoisonError<T>) -> io::Error { io::Error::other("Lock poisoned
 mod tests {
     use {
         super::*,
-        std::{sync::Arc, thread},
+        std::{assert_matches, sync::Arc, thread},
     };
 
     fn open_temp() -> io::Result<(tempfile::TempDir, Store)> {
@@ -431,6 +477,92 @@ mod tests {
 
         assert_eq!(store.get(b"a")?, Some(b"2".to_vec()));
         assert_eq!(store.scan(b"a", b"b")?, [(b"a".to_vec(), b"2".to_vec())]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn compact_of_no_tables_is_a_no_op() -> io::Result<()> {
+        let (_dir, store) = open_temp()?;
+        store.compact()?;
+        assert_eq!(store.get(b"a")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_merges_tables_into_one_with_correct_values() -> io::Result<()> {
+        let (_dir, store) = open_temp()?;
+
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.flush()?;
+        store.put(b"a".to_vec(), b"2".to_vec())?;
+        store.put(b"b".to_vec(), b"3".to_vec())?;
+        store.flush()?;
+
+        let old_paths = {
+            let inner = store.inner.read().map_err(poisoned)?;
+            inner
+                .sstables
+                .iter()
+                .map(|table| table.path().to_path_buf())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(old_paths.len(), 2);
+
+        store.compact()?;
+
+        assert_eq!(store.get(b"a")?, Some(b"2".to_vec()));
+        assert_eq!(store.get(b"b")?, Some(b"3".to_vec()));
+        assert_eq!(store.inner.read().map_err(poisoned)?.sstables.len(), 1);
+
+        for path in old_paths {
+            assert_matches!(
+                fs::metadata(&path),
+                Err(e) if e.kind() == io::ErrorKind::NotFound,
+                "Old table file should have been removed"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn compact_drops_tombstones_for_fully_shadowed_keys() -> io::Result<()> {
+        let (_dir, store) = open_temp()?;
+
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.flush()?;
+        store.delete(b"a")?;
+        store.flush()?;
+        store.compact()?;
+
+        assert_eq!(store.get(b"a")?, None);
+        assert!(
+            store.inner.read().map_err(poisoned)?.sstables.is_empty(),
+            "Fully deleted key should leave no tables after compaction"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn compact_lets_a_newer_value_survive_an_older_tombstone() -> io::Result<()> {
+        let (_dir, store) = open_temp()?;
+
+        // The tombstone lands in the older table, the real value in the newer one, confirming that
+        // a live value isn't dropped just because an older table holds a delete for the same key
+        store.delete(b"a")?;
+        store.flush()?;
+        store.put(b"a".to_vec(), b"2".to_vec())?;
+        store.flush()?;
+        store.compact()?;
+
+        assert_eq!(store.get(b"a")?, Some(b"2".to_vec()));
+        assert_eq!(
+            store.inner.read().map_err(poisoned)?.sstables.len(),
+            1,
+            "A live value should survive compaction as one table"
+        );
 
         Ok(())
     }
