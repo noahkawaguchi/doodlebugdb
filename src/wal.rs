@@ -345,4 +345,50 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn inflated_value_len_running_past_eof_is_silently_treated_as_torn_tail() -> io::Result<()> {
+        // The corrupted length claims far more bytes than are left in the file, so reading it
+        // runs past the true EOF. That looks the same to the reader as a torn write from a crash,
+        // so it is silently treated as one. Both ops were written and fsync'd together as a single
+        // atomic, acknowledged batch, yet nothing is recovered and no error is surfaced. This is an
+        // inherent limitation of record-oriented WALs. The checksum only catches corruption that
+        // leaves a record's length fields intact.
+
+        /// Byte offset of the first op's `value_len` field within the record:
+        /// tag (1) + `num_ops` (4) + op tag (1) + `key_len` (4) + key (b"a", 1 byte) = 11
+        const VALUE_LEN_OFFSET: usize = 1 + 4 + 1 + 4 + 1;
+
+        let (_dir, path) = open_temp()?;
+
+        let mut wal = Wal::open(&path)?;
+        wal.append(&[
+            Op::Put(b"a".to_vec(), b"1".to_vec()),
+            Op::Put(b"b".to_vec(), b"2".to_vec()),
+        ])?;
+        drop(wal);
+
+        let mut bytes = fs::read(&path)?;
+
+        let field = bytes
+            .get_mut(VALUE_LEN_OFFSET..VALUE_LEN_OFFSET + size_of::<u32>())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Log shorter than expected position of value length",
+                )
+            })?;
+
+        // Comfortably larger than the whole file, but small enough that the resulting read doesn't
+        // attempt a roughly 4 GB allocation before reaching EOF like `u32::MAX` would
+        for (byte, corrupted) in field.iter_mut().zip(10_000u32.to_le_bytes()) {
+            *byte = corrupted;
+        }
+
+        fs::write(&path, &bytes)?;
+
+        assert!(Wal::open(&path)?.replay()?.is_empty());
+
+        Ok(())
+    }
 }

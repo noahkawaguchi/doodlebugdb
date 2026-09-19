@@ -1,7 +1,9 @@
 words = [
+    "EOF",
     "clippy",
     "direnv",
     "doodlebugdb",
+    "fsync'd",
     "nixpkgs",
     "pkgs",
     "rustfmt",
