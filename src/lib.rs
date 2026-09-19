@@ -1,16 +1,31 @@
 mod wal;
 
 use {
-    std::{collections::BTreeMap, io, ops::Bound, path::Path},
+    std::{
+        collections::BTreeMap,
+        io,
+        ops::Bound,
+        path::Path,
+        sync::{PoisonError, RwLock},
+    },
     wal::{Op, Wal},
 };
 
-/// An ordered key-value store, durable via a write-ahead log.
+/// An ordered key-value store, durable via a write-ahead log and safe to share across threads (e.g.
+/// via `Arc<Store>`).
 ///
 /// Keys are ordered byte-lexicographically. Every write is appended to the log and `fsync`'d before
 /// it is applied to the in-memory map, and the log is replayed on `open` to recover the map after a
 /// crash.
+///
+/// Reads (`get`/`scan`) may run concurrently with each other, while a write
+/// (`put`/`delete`/`write`) holds an exclusive lock for the whole operation, so a concurrent reader
+/// never observes a partially applied batch.
 pub struct Store {
+    inner: RwLock<Inner>,
+}
+
+struct Inner {
     map: BTreeMap<Vec<u8>, Vec<u8>>,
     wal: Wal,
 }
@@ -48,62 +63,90 @@ impl Store {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let mut wal = Wal::open(path)?;
         let map = wal.replay()?;
-        Ok(Self { map, wal })
+        Ok(Self { inner: RwLock::new(Inner { map, wal }) })
     }
 
     /// # Errors
     ///
-    /// Returns `Err` if the write-ahead log append or its `fsync` fails.
-    pub fn put(&mut self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> io::Result<()> {
+    /// Returns `Err` if the write-ahead log append or its `fsync` fails, or if the internal lock
+    /// is poisoned by a prior panic.
+    pub fn put(&self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> io::Result<()> {
         self.write(WriteBatch::new().put(key, value))
     }
 
-    #[must_use]
-    pub fn get(&self, key: &[u8]) -> Option<&[u8]> { self.map.get(key).map(Vec::as_slice) }
+    /// # Errors
+    ///
+    /// Returns `Err` if the internal lock is poisoned by a prior panic.
+    pub fn get(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.inner.read().map_err(poisoned)?.map.get(key).cloned())
+    }
 
     /// # Errors
     ///
-    /// Returns `Err` if the write-ahead log append or its `fsync` fails.
-    pub fn delete(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        let previous = self.get(key).map(<[u8]>::to_vec);
-        self.write(WriteBatch::new().delete(key))?;
+    /// Returns `Err` if the write-ahead log append or its `fsync` fails, or if the internal lock
+    /// is poisoned by a prior panic.
+    pub fn delete(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        let mut inner = self.inner.write().map_err(poisoned)?;
+        let previous = inner.map.get(key).cloned();
+
+        inner.wal.append(&[Op::Delete(key.to_vec())])?;
+        inner.map.remove(key);
+        drop(inner);
+
         Ok(previous)
     }
 
-    /// Applies every operation in `batch` as a single atomic, durable unit.
+    /// Applies every operation in `batch` as a single atomic, durable unit. The lock is held for
+    /// the whole batch, so a concurrent reader never observes a partially applied batch.
     ///
     /// # Errors
     ///
-    /// Returns `Err` if the write-ahead log append or its `fsync` fails. On error, none of the
-    /// batch's operations are applied.
-    pub fn write(&mut self, batch: WriteBatch) -> io::Result<()> {
+    /// Returns `Err` if the write-ahead log append or its `fsync` fails, or if the internal lock
+    /// is poisoned by a prior panic. On error, none of the batch's operations are applied.
+    pub fn write(&self, batch: WriteBatch) -> io::Result<()> {
         if batch.ops.is_empty() {
             return Ok(());
         }
 
-        self.wal.append(&batch.ops)?;
+        let mut inner = self.inner.write().map_err(poisoned)?;
+        inner.wal.append(&batch.ops)?;
 
         for op in batch.ops {
             match op {
-                Op::Put(key, value) => self.map.insert(key, value),
-                Op::Delete(key) => self.map.remove(&key),
+                Op::Put(key, value) => inner.map.insert(key, value),
+                Op::Delete(key) => inner.map.remove(&key),
             };
         }
+        drop(inner);
 
         Ok(())
     }
 
-    /// Iterates over `[start, end)` in key order.
-    pub fn scan(&self, start: &[u8], end: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
-        self.map
+    /// Returns every entry in `[start, end)` in key order.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the internal lock is poisoned by a prior panic.
+    pub fn scan(&self, start: &[u8], end: &[u8]) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(self
+            .inner
+            .read()
+            .map_err(poisoned)?
+            .map
             .range((Bound::Included(start.to_vec()), Bound::Excluded(end.to_vec())))
-            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
     }
 }
 
+fn poisoned<T>(_: PoisonError<T>) -> io::Error { io::Error::other("Lock poisoned") }
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {
+        super::*,
+        std::{sync::Arc, thread},
+    };
 
     fn open_temp() -> io::Result<(tempfile::TempDir, Store)> {
         let dir = tempfile::tempdir()?;
@@ -114,46 +157,46 @@ mod tests {
     #[test]
     fn get_returns_none_for_missing_key() -> io::Result<()> {
         let (_dir, store) = open_temp()?;
-        assert_eq!(store.get(b"a"), None);
+        assert_eq!(store.get(b"a")?, None);
         Ok(())
     }
 
     #[test]
     fn put_then_get_returns_value() -> io::Result<()> {
-        let (_dir, mut store) = open_temp()?;
+        let (_dir, store) = open_temp()?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
-        assert_eq!(store.get(b"a"), Some(b"1".as_slice()));
+        assert_eq!(store.get(b"a")?, Some(b"1".to_vec()));
         Ok(())
     }
 
     #[test]
     fn put_overwrites_existing_value() -> io::Result<()> {
-        let (_dir, mut store) = open_temp()?;
+        let (_dir, store) = open_temp()?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.put(b"a".to_vec(), b"2".to_vec())?;
-        assert_eq!(store.get(b"a"), Some(b"2".as_slice()));
+        assert_eq!(store.get(b"a")?, Some(b"2".to_vec()));
         Ok(())
     }
 
     #[test]
     fn delete_removes_key_and_returns_old_value() -> io::Result<()> {
-        let (_dir, mut store) = open_temp()?;
+        let (_dir, store) = open_temp()?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         assert_eq!(store.delete(b"a")?, Some(b"1".to_vec()));
-        assert_eq!(store.get(b"a"), None);
+        assert_eq!(store.get(b"a")?, None);
         Ok(())
     }
 
     #[test]
     fn delete_of_missing_key_returns_none() -> io::Result<()> {
-        let (_dir, mut store) = open_temp()?;
+        let (_dir, store) = open_temp()?;
         assert_eq!(store.delete(b"a")?, None);
         Ok(())
     }
 
     #[test]
     fn write_applies_mixed_ops_in_one_batch() -> io::Result<()> {
-        let (_dir, mut store) = open_temp()?;
+        let (_dir, store) = open_temp()?;
 
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.write(
@@ -163,28 +206,28 @@ mod tests {
                 .put(b"c", b"3"),
         )?;
 
-        assert_eq!(store.get(b"a"), None);
-        assert_eq!(store.get(b"b"), Some(b"2".as_slice()));
-        assert_eq!(store.get(b"c"), Some(b"3".as_slice()));
+        assert_eq!(store.get(b"a")?, None);
+        assert_eq!(store.get(b"b")?, Some(b"2".to_vec()));
+        assert_eq!(store.get(b"c")?, Some(b"3".to_vec()));
 
         Ok(())
     }
 
     #[test]
     fn scan_is_ordered_and_half_open() -> io::Result<()> {
-        let (_dir, mut store) = open_temp()?;
+        let (_dir, store) = open_temp()?;
         store.put(b"c".to_vec(), b"3".to_vec())?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.put(b"b".to_vec(), b"2".to_vec())?;
         store.put(b"d".to_vec(), b"4".to_vec())?;
 
-        let results = store.scan(b"a", b"d").collect::<Vec<_>>();
+        let results = store.scan(b"a", b"d")?;
         assert_eq!(
             results,
             [
-                (b"a".as_slice(), b"1".as_slice()),
-                (b"b".as_slice(), b"2".as_slice()),
-                (b"c".as_slice(), b"3".as_slice()),
+                (b"a".to_vec(), b"1".to_vec()),
+                (b"b".to_vec(), b"2".to_vec()),
+                (b"c".to_vec(), b"3".to_vec()),
             ]
         );
         Ok(())
@@ -192,9 +235,9 @@ mod tests {
 
     #[test]
     fn scan_over_empty_range_yields_nothing() -> io::Result<()> {
-        let (_dir, mut store) = open_temp()?;
+        let (_dir, store) = open_temp()?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
-        assert!(store.scan(b"x", b"y").next().is_none());
+        assert!(store.scan(b"x", b"y")?.is_empty());
         Ok(())
     }
 
@@ -203,16 +246,78 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("wal.log");
 
-        let mut store = Store::open(&path)?;
+        let store = Store::open(&path)?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.put(b"b".to_vec(), b"2".to_vec())?;
         store.write(WriteBatch::new().put(b"c", b"3").delete(b"a"))?;
         drop(store);
 
         let reopened = Store::open(&path)?;
-        assert_eq!(reopened.get(b"a"), None);
-        assert_eq!(reopened.get(b"b"), Some(b"2".as_slice()));
-        assert_eq!(reopened.get(b"c"), Some(b"3".as_slice()));
+        assert_eq!(reopened.get(b"a")?, None);
+        assert_eq!(reopened.get(b"b")?, Some(b"2".to_vec()));
+        assert_eq!(reopened.get(b"c")?, Some(b"3".to_vec()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_reader_never_observes_a_partially_applied_batch() -> io::Result<()> {
+        const ITERATIONS: u32 = 200;
+
+        let (_dir, store) = open_temp()?;
+        let shared = Arc::new(store);
+
+        let writer = {
+            let writer_store = Arc::clone(&shared);
+
+            thread::spawn(move || -> io::Result<()> {
+                for generation in 0..ITERATIONS {
+                    let value = generation.to_le_bytes().to_vec();
+                    writer_store.write(
+                        WriteBatch::new()
+                            .put(b"a", value.clone())
+                            .put(b"b", value.clone())
+                            .put(b"c", value),
+                    )?;
+                }
+
+                Ok(())
+            })
+        };
+
+        let reader = {
+            let reader_store = Arc::clone(&shared);
+
+            thread::spawn(move || -> io::Result<()> {
+                for _ in 0..ITERATIONS {
+                    // A single `scan` call reads all three keys under one lock acquisition, unlike
+                    // three separate `get` calls, which could each observe a different completed
+                    // batch and would not actually test batch atomicity
+                    let entries = reader_store.scan(b"a", b"d")?;
+
+                    assert!(
+                        entries.is_empty() || entries.len() == 3,
+                        "Reader observed a partially applied batch (saw {} of 3 keys)",
+                        entries.len()
+                    );
+
+                    if let [(_, a), (_, b), (_, c)] = entries.as_slice() {
+                        assert_eq!(a, b, "Reader observed a partially applied batch");
+                        assert_eq!(b, c, "Reader observed a partially applied batch");
+                    }
+                }
+
+                Ok(())
+            })
+        };
+
+        writer
+            .join()
+            .map_err(|_| io::Error::other("Writer thread panicked"))??;
+
+        reader
+            .join()
+            .map_err(|_| io::Error::other("Reader thread panicked"))??;
 
         Ok(())
     }
