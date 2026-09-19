@@ -1,6 +1,8 @@
+mod framing;
 mod wal;
 
 use {
+    framing::Op,
     std::{
         collections::BTreeMap,
         io,
@@ -8,7 +10,7 @@ use {
         path::Path,
         sync::{PoisonError, RwLock},
     },
-    wal::{Op, Wal},
+    wal::Wal,
 };
 
 /// An ordered key-value store, durable via a write-ahead log and safe to share across threads (e.g.

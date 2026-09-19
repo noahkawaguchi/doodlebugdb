@@ -1,21 +1,16 @@
-use std::{
-    collections::BTreeMap,
-    fs::{File, OpenOptions},
-    io::{self, Read as _, Write as _},
-    iter,
-    path::Path,
+use {
+    crate::framing::{self, Op},
+    std::{
+        collections::BTreeMap,
+        fs::{File, OpenOptions},
+        io::{self, Read as _, Write as _},
+        iter,
+        path::Path,
+    },
 };
 
 const RECORD: u8 = 1;
-const PUT: u8 = 2;
-const DELETE: u8 = 3;
 const CHECKSUM_LEN: usize = size_of::<u32>();
-
-/// A single mutation within a WAL record.
-pub(crate) enum Op {
-    Put(Vec<u8>, Vec<u8>),
-    Delete(Vec<u8>),
-}
 
 /// An append-only, `fsync`'d log of atomic groups of `put`/`delete` operations.
 ///
@@ -89,7 +84,7 @@ impl Wal {
         record.extend_from_slice(&num_ops.to_le_bytes());
 
         for op in ops {
-            Self::write_op(&mut record, op)?;
+            framing::write_op(&mut record, op)?;
         }
 
         let checksum = crc32c::crc32c(&record);
@@ -110,7 +105,7 @@ impl Wal {
         checksum = crc32c::crc32c_append(checksum, &len_buf);
         let num_ops = u32::from_le_bytes(len_buf);
 
-        let ops = iter::repeat_with(|| self.read_op(&mut checksum))
+        let ops = iter::repeat_with(|| framing::read_op(&mut self.file, &mut checksum))
             .take(
                 num_ops
                     .try_into()
@@ -128,72 +123,6 @@ impl Wal {
                 format!("WAL record checksum mismatch: expected {expected}, got {checksum}"),
             )
         })
-    }
-
-    /// Reads a single tagged op, folding its bytes into `checksum`.
-    fn read_op(&mut self, checksum: &mut u32) -> io::Result<Op> {
-        let mut tag = [0u8; 1];
-        self.file.read_exact(&mut tag)?;
-        *checksum = crc32c::crc32c_append(*checksum, &tag);
-
-        let key = self.read_frame(checksum)?;
-
-        match tag[0] {
-            PUT => {
-                let value = self.read_frame(checksum)?;
-                Ok(Op::Put(key, value))
-            }
-
-            DELETE => Ok(Op::Delete(key)),
-
-            other => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Unknown WAL op tag: {other}"),
-            )),
-        }
-    }
-
-    /// Writes a single tagged op.
-    fn write_op(record: &mut Vec<u8>, op: &Op) -> io::Result<()> {
-        match op {
-            Op::Put(key, value) => {
-                record.push(PUT);
-                Self::write_frame(record, key)?;
-                Self::write_frame(record, value)
-            }
-
-            Op::Delete(key) => {
-                record.push(DELETE);
-                Self::write_frame(record, key)
-            }
-        }
-    }
-
-    /// Writes `bytes` as a length-prefixed frame.
-    fn write_frame(record: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
-        let len = u32::try_from(bytes.len())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-
-        record.extend_from_slice(&len.to_le_bytes());
-        record.extend_from_slice(bytes);
-
-        Ok(())
-    }
-
-    /// Reads a length-prefixed frame, folding its bytes into `checksum`.
-    fn read_frame(&mut self, checksum: &mut u32) -> io::Result<Vec<u8>> {
-        let mut len_buf = [0u8; 4];
-        self.file.read_exact(&mut len_buf)?;
-        *checksum = crc32c::crc32c_append(*checksum, &len_buf);
-
-        let len = usize::try_from(u32::from_le_bytes(len_buf))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-        let mut buf = vec![0u8; len];
-        self.file.read_exact(&mut buf)?;
-        *checksum = crc32c::crc32c_append(*checksum, &buf);
-
-        Ok(buf)
     }
 }
 
