@@ -4,7 +4,8 @@ const PUT: u8 = 1;
 const DELETE: u8 = 2;
 
 /// A single mutation in either a WAL record or an SSTable.
-#[cfg_attr(test, derive(Debug, Clone, PartialEq, Eq))]
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum Op {
     Put(Vec<u8>, Vec<u8>),
     Delete(Vec<u8>),
@@ -14,6 +15,14 @@ impl Op {
     pub(crate) fn key(&self) -> &[u8] {
         match self {
             Self::Put(key, _) | Self::Delete(key) => key,
+        }
+    }
+
+    /// Returns the value of `self`, or `None` if it's a tombstone.
+    pub(crate) fn value(&self) -> Option<&[u8]> {
+        match self {
+            Self::Put(_, value) => Some(value),
+            Self::Delete(_) => None,
         }
     }
 }

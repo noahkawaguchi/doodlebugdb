@@ -4,11 +4,12 @@ mod wal;
 
 use {
     framing::Op,
+    sstable::SsTable,
     std::{
         collections::BTreeMap,
         io,
         ops::Bound,
-        path::Path,
+        path::{Path, PathBuf},
         sync::{PoisonError, RwLock},
     },
     wal::Wal,
@@ -22,15 +23,43 @@ use {
 /// crash.
 ///
 /// Reads (`get`/`scan`) may run concurrently with each other, while a write
-/// (`put`/`delete`/`write`) holds an exclusive lock for the whole operation, so a concurrent reader
-/// never observes a partially applied batch.
+/// (`put`/`delete`/`write`/`flush`) holds an exclusive lock for the whole operation, so a
+/// concurrent reader never observes a partially applied batch.
+///
+/// `flush` writes the current in-memory state out as an immutable SSTable and clears the
+/// in-memory map. `get`/`scan` check the map first, then each flushed table newest to oldest, so a
+/// more recent value or tombstone always shadows an older one. `flush` is explicitly triggered by
+/// the caller for now, not automatic, and the WAL is never truncated, so on reopen the full history
+/// is replayed back into the map. Tables flushed in a prior run are not reloaded and become
+/// orphaned files.
 pub struct Store {
     inner: RwLock<Inner>,
 }
 
 struct Inner {
-    map: BTreeMap<Vec<u8>, Vec<u8>>,
+    map: BTreeMap<Vec<u8>, Op>,
     wal: Wal,
+    /// Flushed SSTables, oldest first.
+    sstables: Vec<SsTable>,
+    base_path: PathBuf,
+    next_sstable_id: usize,
+}
+
+impl Inner {
+    /// Resolves `key` against the in-memory map first, then each flushed table newest to oldest,
+    /// stopping at the first entry found (value or tombstone).
+    fn look_up(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.map
+            .get(key)
+            .or_else(|| {
+                self.sstables
+                    .iter()
+                    .rev()
+                    .find_map(|sstable| sstable.get(key))
+            })
+            .and_then(Op::value)
+            .map(<[_]>::to_vec)
+    }
 }
 
 /// A group of `put`/`delete` operations to be applied atomically via [`Store::write`]. Either
@@ -64,9 +93,26 @@ impl Store {
     /// Returns `Err` if the write-ahead log can't be opened or its contents can't be replayed (I/O
     /// failure or corrupt data).
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let mut wal = Wal::open(path)?;
-        let map = wal.replay()?;
-        Ok(Self { inner: RwLock::new(Inner { map, wal }) })
+        let mut wal = Wal::open(&path)?;
+
+        // The WAL already collapses history to the final value per key, with deletes removed, so
+        // wrapping each surviving entry as a `Put` is correct here. There are no flushed tables yet
+        // for a tombstone to need to shadow.
+        let map = wal
+            .replay()?
+            .into_iter()
+            .map(|(key, value)| (key.clone(), Op::Put(key, value)))
+            .collect();
+
+        Ok(Self {
+            inner: RwLock::new(Inner {
+                map,
+                wal,
+                sstables: Vec::new(),
+                base_path: path.as_ref().to_path_buf(),
+                next_sstable_id: 0,
+            }),
+        })
     }
 
     /// # Errors
@@ -81,7 +127,10 @@ impl Store {
     ///
     /// Returns `Err` if the internal lock is poisoned by a prior panic.
     pub fn get(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.inner.read().map_err(poisoned)?.map.get(key).cloned())
+        self.inner
+            .read()
+            .map_err(poisoned)
+            .map(|inner| inner.look_up(key))
     }
 
     /// # Errors
@@ -90,10 +139,10 @@ impl Store {
     /// is poisoned by a prior panic.
     pub fn delete(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let mut inner = self.inner.write().map_err(poisoned)?;
-        let previous = inner.map.get(key).cloned();
+        let previous = inner.look_up(key);
 
         inner.wal.append(&[Op::Delete(key.to_vec())])?;
-        inner.map.remove(key);
+        inner.map.insert(key.to_vec(), Op::Delete(key.to_vec()));
         drop(inner);
 
         Ok(previous)
@@ -115,31 +164,83 @@ impl Store {
         inner.wal.append(&batch.ops)?;
 
         for op in batch.ops {
-            match op {
-                Op::Put(key, value) => inner.map.insert(key, value),
-                Op::Delete(key) => inner.map.remove(&key),
-            };
+            inner.map.insert(op.key().to_vec(), op);
         }
         drop(inner);
 
         Ok(())
     }
 
-    /// Returns every entry in `[start, end)` in key order.
+    /// Returns every live entry in `[start, end)` in key order, merged across the in-memory map
+    /// and every flushed table.
     ///
     /// # Errors
     ///
     /// Returns `Err` if the internal lock is poisoned by a prior panic.
     pub fn scan(&self, start: &[u8], end: &[u8]) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        Ok(self
-            .inner
-            .read()
-            .map_err(poisoned)?
+        let inner = self.inner.read().map_err(poisoned)?;
+        let mut merged = BTreeMap::new();
+
+        // Oldest table first, map last, so each newer source's entries (including tombstones)
+        // overwrite an older source's entry for the same key
+        for sstable in &inner.sstables {
+            for op in sstable.scan(start, end) {
+                merged.insert(op.key().to_vec(), op.clone());
+            }
+        }
+
+        for (key, op) in inner
             .map
             .range((Bound::Included(start.to_vec()), Bound::Excluded(end.to_vec())))
-            .map(|(k, v)| (k.clone(), v.clone()))
+        {
+            merged.insert(key.clone(), op.clone());
+        }
+        drop(inner);
+
+        Ok(merged
+            .into_iter()
+            .filter_map(|(key, op)| op.value().map(|value| (key, value.to_vec())))
             .collect())
     }
+
+    /// Writes the current in-memory state out as a new, immutable SSTable and clears the in-memory
+    /// map. A no-op if the map is empty. The lock is held for the whole operation (including the
+    /// file write), so this blocks concurrent reads and writes until it completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the table can't be written, if the store has flushed more tables than a
+    /// `usize` can count, or if the internal lock is poisoned by a prior panic.
+    pub fn flush(&self) -> io::Result<()> {
+        let mut inner = self.inner.write().map_err(poisoned)?;
+
+        if inner.map.is_empty() {
+            return Ok(());
+        }
+
+        let entries = inner.map.values().cloned().collect::<Vec<_>>();
+        let path = sstable_path(&inner.base_path, inner.next_sstable_id);
+
+        SsTable::write(&path, &entries)?;
+        let sstable = SsTable::open(&path)?;
+
+        inner.sstables.push(sstable);
+        inner.map.clear();
+        inner.next_sstable_id = inner
+            .next_sstable_id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("SSTable ID counter overflowed"))?;
+        drop(inner);
+
+        Ok(())
+    }
+}
+
+/// A path for the `id`th flushed table, derived from the store's base path.
+fn sstable_path(base: &Path, id: usize) -> PathBuf {
+    let mut path = base.as_os_str().to_owned();
+    path.push(format!(".sst.{id}"));
+    PathBuf::from(path)
 }
 
 fn poisoned<T>(_: PoisonError<T>) -> io::Error { io::Error::other("Lock poisoned") }
@@ -259,6 +360,77 @@ mod tests {
         assert_eq!(reopened.get(b"a")?, None);
         assert_eq!(reopened.get(b"b")?, Some(b"2".to_vec()));
         assert_eq!(reopened.get(b"c")?, Some(b"3".to_vec()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn flush_of_empty_store_is_a_no_op() -> io::Result<()> {
+        let (_dir, store) = open_temp()?;
+        store.flush()?;
+        assert_eq!(store.get(b"a")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn get_still_finds_a_value_after_flush() -> io::Result<()> {
+        let (_dir, store) = open_temp()?;
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.flush()?;
+        assert_eq!(store.get(b"a")?, Some(b"1".to_vec()));
+        Ok(())
+    }
+
+    #[test]
+    fn delete_after_flush_shadows_the_flushed_value() -> io::Result<()> {
+        let (_dir, store) = open_temp()?;
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.flush()?;
+        assert_eq!(store.delete(b"a")?, Some(b"1".to_vec()));
+        assert_eq!(store.get(b"a")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn put_after_flush_shadows_the_flushed_value() -> io::Result<()> {
+        let (_dir, store) = open_temp()?;
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.flush()?;
+        store.put(b"a".to_vec(), b"2".to_vec())?;
+        assert_eq!(store.get(b"a")?, Some(b"2".to_vec()));
+        Ok(())
+    }
+
+    #[test]
+    fn scan_merges_flushed_and_live_data() -> io::Result<()> {
+        let (_dir, store) = open_temp()?;
+
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.put(b"b".to_vec(), b"2".to_vec())?;
+        store.flush()?;
+
+        store.delete(b"a")?;
+        store.put(b"c".to_vec(), b"3".to_vec())?;
+
+        assert_eq!(
+            store.scan(b"a", b"d")?,
+            [(b"b".to_vec(), b"2".to_vec()), (b"c".to_vec(), b"3".to_vec())]
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn older_flushed_table_is_shadowed_by_a_newer_one() -> io::Result<()> {
+        let (_dir, store) = open_temp()?;
+
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.flush()?;
+        store.put(b"a".to_vec(), b"2".to_vec())?;
+        store.flush()?;
+
+        assert_eq!(store.get(b"a")?, Some(b"2".to_vec()));
+        assert_eq!(store.scan(b"a", b"b")?, [(b"a".to_vec(), b"2".to_vec())]);
 
         Ok(())
     }
