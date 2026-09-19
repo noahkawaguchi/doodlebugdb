@@ -266,6 +266,64 @@ mod tests {
     }
 
     #[test]
+    fn replay_recovers_exact_prefix_of_complete_records_at_every_truncation_length()
+    -> io::Result<()> {
+        let (_dir, path) = open_temp()?;
+        let mut wal = Wal::open(&path)?;
+
+        // The map state durable as of each record boundary, in the order records were appended,
+        // starting from an empty log
+        let mut boundaries = vec![(0, BTreeMap::new())];
+        let mut expected = BTreeMap::new();
+
+        for batch in [
+            vec![Op::Put(b"a".to_vec(), b"1".to_vec())],
+            vec![Op::Put(b"b".to_vec(), b"2".to_vec()), Op::Delete(b"a".to_vec())],
+            vec![Op::Put(b"c".to_vec(), b"3".to_vec())],
+        ] {
+            for op in &batch {
+                match op {
+                    Op::Put(key, value) => expected.insert(key.clone(), value.clone()),
+                    Op::Delete(key) => expected.remove(key),
+                };
+            }
+
+            wal.append(&batch)?;
+
+            let record_end = usize::try_from(fs::metadata(&path)?.len())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+            boundaries.push((record_end, expected.clone()));
+        }
+
+        drop(wal);
+
+        let full = fs::read(&path)?;
+
+        // At every possible truncation length, replay must recover exactly the state as of the
+        // last record boundary at or before that length
+        for len in 0..=full.len() {
+            let truncated = full.iter().take(len).copied().collect::<Vec<_>>();
+            fs::write(&path, &truncated)?;
+
+            let expected_at_len = boundaries
+                .iter()
+                .take_while(|(boundary_len, _)| *boundary_len <= len)
+                .last()
+                .map(|(_, map)| map.clone())
+                .unwrap_or_default();
+
+            assert_eq!(
+                Wal::open(&path)?.replay()?,
+                expected_at_len,
+                "Mismatch at truncation length {len}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn replay_rejects_a_corrupted_complete_record() -> io::Result<()> {
         let (_dir, path) = open_temp()?;
 
