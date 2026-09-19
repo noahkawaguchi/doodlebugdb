@@ -235,33 +235,6 @@ mod tests {
     }
 
     #[test]
-    fn replay_discards_entire_torn_trailing_record() -> io::Result<()> {
-        let (_dir, path) = open_temp()?;
-
-        let mut wal = Wal::open(&path)?;
-        wal.append(&[Op::Put(b"a".to_vec(), b"1".to_vec())])?;
-        wal.append(&[
-            Op::Put(b"b".to_vec(), b"2".to_vec()),
-            Op::Put(b"c".to_vec(), b"3".to_vec()),
-        ])?;
-        drop(wal);
-
-        // Simulate a crash mid-append by chopping the last byte off the file, landing inside the
-        // second record (no record is 1 byte long)
-        let file_len = fs::metadata(&path)?.len();
-        let file = OpenOptions::new().write(true).open(&path)?;
-        file.set_len(file_len.saturating_sub(1))?;
-        drop(file);
-
-        let map = Wal::open(&path)?.replay()?;
-        assert_eq!(map.get(b"a".as_slice()), Some(&b"1".to_vec()));
-        assert_eq!(map.get(b"b".as_slice()), None);
-        assert_eq!(map.get(b"c".as_slice()), None);
-
-        Ok(())
-    }
-
-    #[test]
     fn replay_recovers_exact_prefix_of_complete_records_at_every_truncation_length()
     -> io::Result<()> {
         let (_dir, path) = open_temp()?;
