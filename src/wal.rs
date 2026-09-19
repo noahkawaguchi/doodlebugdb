@@ -213,9 +213,7 @@ mod tests {
     #[test]
     fn replay_of_fresh_log_is_empty() -> io::Result<()> {
         let (_dir, path) = open_temp()?;
-        let mut wal = Wal::open(&path)?;
-        let map = wal.replay()?;
-        assert!(map.is_empty());
+        assert!(Wal::open(&path)?.replay()?.is_empty());
         Ok(())
     }
 
@@ -229,8 +227,7 @@ mod tests {
         wal.append(&[Op::Put(b"b".to_vec(), b"3".to_vec())])?;
         drop(wal);
 
-        let mut reopened = Wal::open(&path)?;
-        let map = reopened.replay()?;
+        let map = Wal::open(&path)?.replay()?;
         assert_eq!(map.get(b"a".as_slice()), None);
         assert_eq!(map.get(b"b".as_slice()), Some(&b"3".to_vec()));
 
@@ -256,8 +253,7 @@ mod tests {
         file.set_len(file_len.saturating_sub(1))?;
         drop(file);
 
-        let mut reopened = Wal::open(&path)?;
-        let map = reopened.replay()?;
+        let map = Wal::open(&path)?.replay()?;
         assert_eq!(map.get(b"a".as_slice()), Some(&b"1".to_vec()));
         assert_eq!(map.get(b"b".as_slice()), None);
         assert_eq!(map.get(b"c".as_slice()), None);
@@ -342,8 +338,10 @@ mod tests {
         }
         fs::write(&path, &bytes)?;
 
-        let mut reopened = Wal::open(&path)?;
-        assert_matches!(reopened.replay(), Err(e) if e.kind() == io::ErrorKind::InvalidData);
+        assert_matches!(
+            Wal::open(&path)?.replay(),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        );
 
         Ok(())
     }

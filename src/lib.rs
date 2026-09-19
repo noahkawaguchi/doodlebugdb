@@ -181,7 +181,7 @@ mod tests {
         let results = store.scan(b"a", b"d").collect::<Vec<_>>();
         assert_eq!(
             results,
-            vec![
+            [
                 (b"a".as_slice(), b"1".as_slice()),
                 (b"b".as_slice(), b"2".as_slice()),
                 (b"c".as_slice(), b"3".as_slice()),
