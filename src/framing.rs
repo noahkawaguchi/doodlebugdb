@@ -10,6 +10,14 @@ pub(crate) enum Op {
     Delete(Vec<u8>),
 }
 
+impl Op {
+    pub(crate) fn key(&self) -> &[u8] {
+        match self {
+            Self::Put(key, _) | Self::Delete(key) => key,
+        }
+    }
+}
+
 /// Reads a single tagged op, folding its bytes into `checksum`.
 pub(crate) fn read_op(reader: &mut impl Read, checksum: &mut u32) -> io::Result<Op> {
     let mut tag = [0u8; 1];
