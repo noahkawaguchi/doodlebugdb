@@ -1,5 +1,9 @@
 use {
-    crate::framing::{self, Op},
+    crate::{
+        WithChecksum as _, compare_checksums,
+        framing::{self, Op},
+        read_u32_le,
+    },
     std::{
         collections::BTreeMap,
         fs::{File, OpenOptions},
@@ -10,7 +14,6 @@ use {
 };
 
 const RECORD: u8 = 1;
-const CHECKSUM_LEN: usize = size_of::<u32>();
 
 /// An append-only, `fsync`'d log of atomic groups of `put`/`delete` operations.
 ///
@@ -30,48 +33,51 @@ pub(crate) struct Wal {
 impl Wal {
     /// Opens the log file at `path`, creating it if it doesn't exist.
     pub(crate) fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let file = OpenOptions::new()
+        OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
-            .open(path)?;
-
-        Ok(Self { file })
+            .open(path)
+            .map(|file| Self { file })
     }
 
     /// Replays every record in the log, in order, producing the map state it represents. Meant to
     /// be called once, right after `open`.
     pub(crate) fn replay(&mut self) -> io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
-        let mut map = BTreeMap::new();
-
-        loop {
+        iter::from_fn(|| {
             let mut tag = [0u8; 1];
-            let bytes_read = self.file.read(&mut tag)?;
 
-            if bytes_read == 0 {
-                break Ok(map);
+            match self.file.read(&mut tag) {
+                Err(e) => return Some(Err(e)),
+                Ok(0) => return None,
+                Ok(_) => {}
             }
 
             if tag[0] != RECORD {
-                break Err(io::Error::new(
+                return Some(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("Unknown WAL record tag: {}", tag[0]),
-                ));
+                )));
             }
 
             match self.read_record_body(tag[0]) {
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break Ok(map),
-                Err(e) => break Err(e),
-                Ok(ops) => {
-                    for op in ops {
-                        match op {
-                            Op::Put(key, value) => map.insert(key, value),
-                            Op::Delete(key) => map.remove(&key),
-                        };
-                    }
-                }
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => None,
+                Err(e) => Some(Err(e)),
+                Ok(ops) => Some(Ok(ops)),
             }
-        }
+        })
+        .try_fold(BTreeMap::new(), |mut map, ops_res| {
+            ops_res.map(|ops| {
+                for op in ops {
+                    match op {
+                        Op::Put(key, value) => map.insert(key, value),
+                        Op::Delete(key) => map.remove(&key),
+                    };
+                }
+
+                map
+            })
+        })
     }
 
     /// Appends `ops` as a single record and `fsync`s it before returning, so the whole group is
@@ -80,15 +86,18 @@ impl Wal {
         let num_ops =
             u32::try_from(ops.len()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-        let mut record = vec![RECORD];
-        record.extend_from_slice(&num_ops.to_le_bytes());
+        let framed_ops = ops
+            .iter()
+            .map(Op::framed_bytes)
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten();
 
-        for op in ops {
-            framing::write_op(&mut record, op)?;
-        }
-
-        let checksum = crc32c::crc32c(&record);
-        record.extend_from_slice(&checksum.to_le_bytes());
+        let record = iter::once(RECORD)
+            .chain(num_ops.to_le_bytes())
+            .chain(framed_ops)
+            .collect::<Vec<_>>()
+            .with_checksum();
 
         self.file.write_all(&record)?;
         self.file.sync_data()
@@ -98,12 +107,8 @@ impl Wal {
     /// the trailing checksum. Verifies the checksum against everything read (including `tag`)
     /// before the ops are returned.
     fn read_record_body(&mut self, tag: u8) -> io::Result<Vec<Op>> {
-        let mut checksum = crc32c::crc32c(&[tag]);
-
-        let mut len_buf = [0u8; 4];
-        self.file.read_exact(&mut len_buf)?;
-        checksum = crc32c::crc32c_append(checksum, &len_buf);
-        let num_ops = u32::from_le_bytes(len_buf);
+        let num_ops = read_u32_le(&mut self.file)?;
+        let mut checksum = crc32c::crc32c_append(crc32c::crc32c(&[tag]), &num_ops.to_le_bytes());
 
         let ops = iter::repeat_with(|| framing::read_op(&mut self.file, &mut checksum))
             .take(
@@ -113,16 +118,9 @@ impl Wal {
             )
             .collect::<io::Result<_>>()?;
 
-        let mut checksum_buf = [0u8; CHECKSUM_LEN];
-        self.file.read_exact(&mut checksum_buf)?;
-        let expected = u32::from_le_bytes(checksum_buf);
+        compare_checksums(read_u32_le(&mut self.file)?, checksum, "WAL")?;
 
-        (checksum == expected).then_some(ops).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("WAL record checksum mismatch: expected {expected}, got {checksum}"),
-            )
-        })
+        Ok(ops)
     }
 }
 
@@ -132,6 +130,8 @@ mod tests {
         super::*,
         std::{assert_matches, fs, path::PathBuf},
     };
+
+    const CHECKSUM_LEN: usize = size_of::<u32>();
 
     fn open_temp() -> io::Result<(tempfile::TempDir, PathBuf)> {
         let dir = tempfile::tempdir()?;

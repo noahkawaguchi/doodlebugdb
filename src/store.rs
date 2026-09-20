@@ -169,10 +169,10 @@ impl Store {
 
         let mut inner = self.inner.write().map_err(poisoned)?;
         inner.wal.append(&batch.ops)?;
+        inner
+            .map
+            .extend(batch.ops.into_iter().map(|op| (op.key().to_vec(), op)));
 
-        for op in batch.ops {
-            inner.map.insert(op.key().to_vec(), op);
-        }
         drop(inner);
 
         Ok(())
@@ -186,27 +186,24 @@ impl Store {
     /// Returns `Err` if the internal lock is poisoned by a prior panic.
     pub fn scan(&self, start: &[u8], end: &[u8]) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let inner = self.inner.read().map_err(poisoned)?;
-        let mut merged = BTreeMap::new();
 
-        // Oldest table first, map last, so each newer source's entries (including tombstones)
-        // overwrite an older source's entry for the same key
-        for sstable in &inner.sstables {
-            for op in sstable.scan(start, end) {
-                merged.insert(op.key().to_vec(), op.clone());
-            }
-        }
-
-        for (key, op) in inner
-            .map
-            .range((Bound::Included(start.to_vec()), Bound::Excluded(end.to_vec())))
-        {
-            merged.insert(key.clone(), op.clone());
-        }
-        drop(inner);
-
-        Ok(merged
+        // Iterate through tables oldest to newest, followed by the in-memory map last, so each
+        // newer source's entries (including tombstones) overwrite any older source's entries for
+        // the same keys
+        Ok(inner
+            .sstables
+            .iter()
+            .flat_map(|sstable| sstable.scan(start, end))
+            .map(|op| (op.key().to_vec(), op.clone()))
+            .chain(
+                inner
+                    .map
+                    .range((Bound::Included(start.to_vec()), Bound::Excluded(end.to_vec())))
+                    .map(|(key, op)| (key.clone(), op.clone())),
+            )
+            .collect::<BTreeMap<_, _>>()
             .into_iter()
-            .filter_map(|(key, op)| op.value().map(|value| (key, value.to_vec())))
+            .filter_map(|(key, op)| op.into_value().map(|v| (key, v)))
             .collect())
     }
 
@@ -225,10 +222,8 @@ impl Store {
             return Ok(());
         }
 
-        let entries = inner.map.values().cloned().collect::<Vec<_>>();
         let path = inner.next_sstable_path()?;
-
-        SsTable::write(&path, &entries)?;
+        SsTable::write(&path, &inner.map.values().cloned().collect::<Vec<_>>())?;
         inner.sstables.push(SsTable::open(&path)?);
         inner.map.clear();
         drop(inner);

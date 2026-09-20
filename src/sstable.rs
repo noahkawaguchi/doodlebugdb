@@ -1,8 +1,13 @@
 use {
-    crate::framing::{self, Op},
+    crate::{
+        WithChecksum as _, compare_checksums,
+        framing::{self, Op},
+        read_u32_le,
+    },
     std::{
         fs::{self, File},
-        io::{self, Cursor, Read as _, Write as _},
+        io::{self, Cursor, Write as _},
+        iter,
         path::{Path, PathBuf},
         slice,
     },
@@ -31,14 +36,13 @@ impl SsTable {
     ///
     /// Returns `Err` if the file can't be created or the write/`fsync` fails.
     pub(crate) fn write(path: impl AsRef<Path>, entries: &[Op]) -> io::Result<()> {
-        let mut payload = Vec::new();
-
-        for entry in entries {
-            framing::write_op(&mut payload, entry)?;
-        }
-
-        let checksum = crc32c::crc32c(&payload);
-        payload.extend_from_slice(&checksum.to_le_bytes());
+        let payload = entries
+            .iter()
+            .try_fold(Vec::new(), |mut acc, op| {
+                acc.extend(op.framed_bytes()?);
+                io::Result::Ok(acc)
+            })?
+            .with_checksum();
 
         let mut file = File::create(path)?;
         file.write_all(&payload)?;
@@ -54,31 +58,27 @@ impl SsTable {
     pub(crate) fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let bytes = fs::read(&path)?;
 
-        let payload_len = bytes.len().checked_sub(CHECKSUM_LEN).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "SSTable is too short to contain a checksum")
-        })?;
+        let payload_len = bytes
+            .len()
+            .checked_sub(CHECKSUM_LEN)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SSTable is too short to contain a checksum",
+                )
+            })?
+            .try_into()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         let mut cursor = Cursor::new(bytes);
         let mut checksum = 0u32;
-        let mut entries = Vec::new();
 
-        while usize::try_from(cursor.position())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-            < payload_len
-        {
-            entries.push(framing::read_op(&mut cursor, &mut checksum)?);
-        }
+        let entries = iter::from_fn(|| {
+            (cursor.position() < payload_len).then(|| framing::read_op(&mut cursor, &mut checksum))
+        })
+        .collect::<io::Result<_>>()?;
 
-        let mut checksum_buf = [0u8; CHECKSUM_LEN];
-        cursor.read_exact(&mut checksum_buf)?;
-        let expected = u32::from_le_bytes(checksum_buf);
-
-        if checksum != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("SSTable checksum mismatch: expected {expected}, got {checksum}"),
-            ));
-        }
+        compare_checksums(read_u32_le(&mut cursor)?, checksum, "SSTable")?;
 
         Ok(Self { path: path.as_ref().to_path_buf(), entries })
     }
