@@ -4,6 +4,7 @@ use {
         framing::{self, Op},
         read_u32_le,
     },
+    itertools::Itertools as _,
     std::{
         collections::BTreeMap,
         fs::{File, OpenOptions},
@@ -68,8 +69,8 @@ impl Wal {
                 Ok(ops) => Some(Ok(ops)),
             }
         })
-        .collect::<io::Result<Vec<_>>>()
-        .map(|op_vecs| {
+        .try_collect()
+        .map(|op_vecs: Vec<_>| {
             op_vecs
                 .into_iter()
                 .flatten()
@@ -87,7 +88,7 @@ impl Wal {
         let framed_ops = ops
             .iter()
             .map(Op::framed_bytes)
-            .collect::<io::Result<Vec<_>>>()?
+            .try_collect::<_, Vec<_>, _>()?
             .into_iter()
             .flatten();
 
@@ -114,7 +115,7 @@ impl Wal {
                     .try_into()
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
             )
-            .collect::<io::Result<_>>()?;
+            .try_collect()?;
 
         compare_checksums(read_u32_le(&mut self.file)?, checksum, "WAL")?;
 

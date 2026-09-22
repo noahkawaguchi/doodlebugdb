@@ -4,6 +4,7 @@ use {
         framing::{self, Op},
         read_u32_le,
     },
+    itertools::Itertools as _,
     std::{
         fs::{self, File},
         io::{self, Cursor, Write as _},
@@ -76,7 +77,7 @@ impl SsTable {
         let entries = iter::from_fn(|| {
             (cursor.position() < payload_len).then(|| framing::read_op(&mut cursor, &mut checksum))
         })
-        .collect::<io::Result<_>>()?;
+        .try_collect()?;
 
         compare_checksums(read_u32_le(&mut cursor)?, checksum, "SSTable")?;
 

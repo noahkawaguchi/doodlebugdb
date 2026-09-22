@@ -12,6 +12,7 @@ words = [
     "rustup",
     "sstable",
     "sstables",
+    "vecs",
 ]
 ignore_paths = [
     "Cargo.lock",

@@ -125,7 +125,7 @@ impl Store {
         let sstables = sstable_paths
             .into_iter()
             .map(|(_, sstable_path)| SsTable::open(sstable_path))
-            .collect::<io::Result<_>>()?;
+            .try_collect()?;
 
         Ok(Self {
             inner: RwLock::new(Inner {
@@ -339,8 +339,8 @@ fn find_sstable_paths(base_path: &Path) -> io::Result<Vec<(usize, PathBuf)>> {
             })
             .transpose()
     })
-    .collect::<io::Result<Vec<_>>>()
-    .map(|found| {
+    .try_collect()
+    .map(|found: Vec<_>| {
         found
             .into_iter()
             .sorted_unstable_by_key(|(id, _)| *id)
