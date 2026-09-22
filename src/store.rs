@@ -1,5 +1,6 @@
 use {
     crate::{framing::Op, sstable::SsTable, wal::Wal},
+    itertools::Itertools as _,
     std::{
         collections::BTreeMap,
         fs, io,
@@ -23,9 +24,12 @@ use {
 /// `flush` writes the current in-memory state out as an immutable SSTable and clears the
 /// in-memory map. `get`/`scan` check the map first, then each flushed table newest to oldest, so a
 /// more recent value or tombstone always shadows an older one. `flush` is explicitly triggered by
-/// the caller for now, not automatic, and the WAL is never truncated, so on reopen the full history
-/// is replayed back into the map. Tables flushed in a prior run are not reloaded and become
-/// orphaned files.
+/// the caller for now, not automatic.
+///
+/// `open` reloads every SSTable left over from a prior run alongside replaying the WAL, so a
+/// flushed table survives a restart. The WAL is never truncated, so its full history is still
+/// replayed into the map on every `open`, which is redundant with the reloaded tables but not
+/// incorrect.
 pub struct Store {
     inner: RwLock<Inner>,
 }
@@ -102,22 +106,34 @@ impl Store {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let mut wal = Wal::open(&path)?;
 
-        // The WAL already collapses history to the final value per key, with deletes removed, so
-        // wrapping each surviving entry as a `Put` is correct here. There are no flushed tables yet
-        // for a tombstone to need to shadow.
-        let map = wal
-            .replay()?
+        // The WAL collapses history to the final op per key, including tombstones for deleted keys.
+        // Tombstones are kept so one for a key deleted after a table was flushed can shadow the
+        // stale entry still sitting in that table.
+        let map = wal.replay()?;
+
+        let sstable_paths = find_sstable_paths(path.as_ref())?;
+
+        let next_sstable_id = sstable_paths
+            .last()
+            .map(|(id, _)| {
+                id.checked_add(1)
+                    .ok_or_else(|| io::Error::other("SSTable ID counter overflowed"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+
+        let sstables = sstable_paths
             .into_iter()
-            .map(|(key, value)| (key.clone(), Op::Put(key, value)))
-            .collect();
+            .map(|(_, sstable_path)| SsTable::open(sstable_path))
+            .collect::<io::Result<_>>()?;
 
         Ok(Self {
             inner: RwLock::new(Inner {
                 map,
                 wal,
-                sstables: Vec::new(),
+                sstables,
                 base_path: path.as_ref().to_path_buf(),
-                next_sstable_id: 0,
+                next_sstable_id,
             }),
         })
     }
@@ -279,6 +295,58 @@ impl Store {
 }
 
 fn poisoned<T>(_: PoisonError<T>) -> io::Error { io::Error::other("Lock poisoned") }
+
+/// Finds every SSTable left over from a prior run for the store at `base_path`, i.e. every sibling
+/// file named `<base_path>.sst.<id>`, sorted oldest (lowest ID) first.
+///
+/// # Errors
+///
+/// Returns `Err` if `base_path` has no file name, if its file name isn't valid UTF-8, or if the
+/// store's directory can't be read.
+fn find_sstable_paths(base_path: &Path) -> io::Result<Vec<(usize, PathBuf)>> {
+    let prefix = format!(
+        "{}.sst.",
+        base_path
+            .file_name()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Store path has no file name: {}", base_path.display()),
+                )
+            })?
+            .to_str()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Store path's file name is not valid UTF-8: {}", base_path.display()),
+                )
+            })?
+    );
+
+    fs::read_dir(match base_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    })?
+    .map(|entry_res| entry_res.map(|entry| entry.path()))
+    .filter_map(|path_res| {
+        path_res
+            .map(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_prefix(&prefix))
+                    .and_then(|id| id.parse().ok())
+                    .map(|id| (id, path))
+            })
+            .transpose()
+    })
+    .collect::<io::Result<Vec<_>>>()
+    .map(|found| {
+        found
+            .into_iter()
+            .sorted_unstable_by_key(|(id, _)| *id)
+            .collect()
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -466,6 +534,82 @@ mod tests {
 
         assert_eq!(store.get(b"a")?, Some(b"2".to_vec()));
         assert_eq!(store.scan(b"a", b"b")?, [(b"a".to_vec(), b"2".to_vec())]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_reloads_flushed_sstables() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wal.log");
+
+        let store = Store::open(&path)?;
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.flush()?;
+        store.put(b"b".to_vec(), b"2".to_vec())?;
+        store.flush()?;
+        drop(store);
+
+        let reopened = Store::open(&path)?;
+        assert_eq!(reopened.get(b"a")?, Some(b"1".to_vec()));
+        assert_eq!(reopened.get(b"b")?, Some(b"2".to_vec()));
+        assert_eq!(reopened.inner.read().map_err(poisoned)?.sstables.len(), 2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn flushing_after_reopen_uses_a_fresh_sstable_id_instead_of_overwriting() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wal.log");
+
+        // First run leaves one flushed table behind
+        let store = Store::open(&path)?;
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.flush()?;
+        drop(store);
+
+        // Second run reopens, then flushes again. If the ID counter reset to 0 instead of
+        // continuing from the reloaded table, this flush would overwrite the first run's table
+        // file on disk rather than creating a second one.
+        let reopened = Store::open(&path)?;
+        reopened.put(b"b".to_vec(), b"2".to_vec())?;
+        reopened.flush()?;
+        drop(reopened);
+
+        let reopened_again = Store::open(&path)?;
+        assert_eq!(reopened_again.get(b"a")?, Some(b"1".to_vec()));
+        assert_eq!(reopened_again.get(b"b")?, Some(b"2".to_vec()));
+        assert_eq!(
+            reopened_again
+                .inner
+                .read()
+                .map_err(poisoned)?
+                .sstables
+                .len(),
+            2,
+            "Flushing after reopen should add a new table file, not overwrite the old one"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn delete_after_flush_stays_deleted_across_reopen() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wal.log");
+
+        // The value lands in a flushed table, then gets deleted afterward with nothing to supersede
+        // it. Only a tombstone carried into the reopened map can shadow the stale value still
+        // sitting in that table.
+        let store = Store::open(&path)?;
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.flush()?;
+        store.delete(b"a")?;
+        drop(store);
+
+        let reopened = Store::open(&path)?;
+        assert_eq!(reopened.get(b"a")?, None);
 
         Ok(())
     }

@@ -41,9 +41,11 @@ impl Wal {
             .map(|file| Self { file })
     }
 
-    /// Replays every record in the log, in order, producing the map state it represents. Meant to
-    /// be called once, right after `open`.
-    pub(crate) fn replay(&mut self) -> io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+    /// Replays every record in the log, in order, producing the final op (value or tombstone) per
+    /// key it represents. A tombstone is kept so a caller merging this against an older data source
+    /// (e.g. a flushed SSTable) can tell "deleted" apart from "never touched" and shadow the older
+    /// source correctly. Meant to be called once, right after `open`.
+    pub(crate) fn replay(&mut self) -> io::Result<BTreeMap<Vec<u8>, Op>> {
         iter::from_fn(|| {
             let mut tag = [0u8; 1];
 
@@ -66,17 +68,13 @@ impl Wal {
                 Ok(ops) => Some(Ok(ops)),
             }
         })
-        .try_fold(BTreeMap::new(), |mut map, ops_res| {
-            ops_res.map(|ops| {
-                for op in ops {
-                    match op {
-                        Op::Put(key, value) => map.insert(key, value),
-                        Op::Delete(key) => map.remove(&key),
-                    };
-                }
-
-                map
-            })
+        .collect::<io::Result<Vec<_>>>()
+        .map(|op_vecs| {
+            op_vecs
+                .into_iter()
+                .flatten()
+                .map(|op| (op.key().to_vec(), op))
+                .collect()
         })
     }
 
@@ -157,8 +155,8 @@ mod tests {
         drop(wal);
 
         let map = Wal::open(&path)?.replay()?;
-        assert_eq!(map.get(b"a".as_slice()), None);
-        assert_eq!(map.get(b"b".as_slice()), Some(&b"3".to_vec()));
+        assert_eq!(map.get(b"a".as_slice()), Some(&Op::Delete(b"a".to_vec())));
+        assert_eq!(map.get(b"b".as_slice()), Some(&Op::Put(b"b".to_vec(), b"3".to_vec())));
 
         Ok(())
     }
@@ -180,10 +178,7 @@ mod tests {
             vec![Op::Put(b"c".to_vec(), b"3".to_vec())],
         ] {
             for op in &batch {
-                match op {
-                    Op::Put(key, value) => expected.insert(key.clone(), value.clone()),
-                    Op::Delete(key) => expected.remove(key),
-                };
+                expected.insert(op.key().to_vec(), op.clone());
             }
 
             wal.append(&batch)?;
