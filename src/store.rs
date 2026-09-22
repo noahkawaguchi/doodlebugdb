@@ -360,22 +360,27 @@ mod tests {
         std::{assert_matches, sync::Arc, thread},
     };
 
-    fn open_temp() -> io::Result<(tempfile::TempDir, Store)> {
+    /// Creates a temporary directory and opens a `Store` at path `wal.log` relative to that
+    /// directory, returning the directory, the path used for the `Store`, and the `Store` itself.
+    /// The directory is deleted when dropped, so it should be bound and held as long as it is
+    /// needed even if not used directly.
+    fn open_temp() -> io::Result<(tempfile::TempDir, PathBuf, Store)> {
         let dir = tempfile::tempdir()?;
-        let store = Store::open(dir.path().join("wal.log"))?;
-        Ok((dir, store))
+        let path = dir.path().join("wal.log");
+        let store = Store::open(&path)?;
+        Ok((dir, path, store))
     }
 
     #[test]
     fn get_returns_none_for_missing_key() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
         assert_eq!(store.get(b"a")?, None);
         Ok(())
     }
 
     #[test]
     fn put_then_get_returns_value() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         assert_eq!(store.get(b"a")?, Some(b"1".to_vec()));
         Ok(())
@@ -383,7 +388,7 @@ mod tests {
 
     #[test]
     fn put_overwrites_existing_value() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.put(b"a".to_vec(), b"2".to_vec())?;
         assert_eq!(store.get(b"a")?, Some(b"2".to_vec()));
@@ -392,7 +397,7 @@ mod tests {
 
     #[test]
     fn delete_removes_key_and_returns_old_value() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         assert_eq!(store.delete(b"a")?, Some(b"1".to_vec()));
         assert_eq!(store.get(b"a")?, None);
@@ -401,14 +406,14 @@ mod tests {
 
     #[test]
     fn delete_of_missing_key_returns_none() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
         assert_eq!(store.delete(b"a")?, None);
         Ok(())
     }
 
     #[test]
     fn write_applies_mixed_ops_in_one_batch() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
 
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.write(
@@ -427,7 +432,7 @@ mod tests {
 
     #[test]
     fn scan_is_ordered_and_half_open() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
         store.put(b"c".to_vec(), b"3".to_vec())?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.put(b"b".to_vec(), b"2".to_vec())?;
@@ -447,7 +452,7 @@ mod tests {
 
     #[test]
     fn scan_over_empty_range_yields_nothing() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         assert!(store.scan(b"x", b"y")?.is_empty());
         Ok(())
@@ -455,10 +460,8 @@ mod tests {
 
     #[test]
     fn reopening_replays_prior_writes() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("wal.log");
+        let (_dir, path, store) = open_temp()?;
 
-        let store = Store::open(&path)?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.put(b"b".to_vec(), b"2".to_vec())?;
         store.write(WriteBatch::new().put(b"c", b"3").delete(b"a"))?;
@@ -474,7 +477,7 @@ mod tests {
 
     #[test]
     fn flush_of_empty_store_is_a_no_op() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
         store.flush()?;
         assert_eq!(store.get(b"a")?, None);
         Ok(())
@@ -482,7 +485,7 @@ mod tests {
 
     #[test]
     fn get_still_finds_a_value_after_flush() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.flush()?;
         assert_eq!(store.get(b"a")?, Some(b"1".to_vec()));
@@ -491,7 +494,7 @@ mod tests {
 
     #[test]
     fn delete_after_flush_shadows_the_flushed_value() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.flush()?;
         assert_eq!(store.delete(b"a")?, Some(b"1".to_vec()));
@@ -501,7 +504,7 @@ mod tests {
 
     #[test]
     fn put_after_flush_shadows_the_flushed_value() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.flush()?;
         store.put(b"a".to_vec(), b"2".to_vec())?;
@@ -511,7 +514,7 @@ mod tests {
 
     #[test]
     fn scan_merges_flushed_and_live_data() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
 
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.put(b"b".to_vec(), b"2".to_vec())?;
@@ -530,7 +533,7 @@ mod tests {
 
     #[test]
     fn older_flushed_table_is_shadowed_by_a_newer_one() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
 
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.flush()?;
@@ -545,10 +548,8 @@ mod tests {
 
     #[test]
     fn reopening_reloads_flushed_sstables() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("wal.log");
+        let (_dir, path, store) = open_temp()?;
 
-        let store = Store::open(&path)?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.flush()?;
         store.put(b"b".to_vec(), b"2".to_vec())?;
@@ -565,11 +566,9 @@ mod tests {
 
     #[test]
     fn flushing_after_reopen_uses_a_fresh_sstable_id_instead_of_overwriting() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("wal.log");
+        let (_dir, path, store) = open_temp()?;
 
         // First run leaves one flushed table behind
-        let store = Store::open(&path)?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.flush()?;
         drop(store);
@@ -601,13 +600,11 @@ mod tests {
 
     #[test]
     fn delete_after_flush_stays_deleted_across_reopen() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("wal.log");
+        let (_dir, path, store) = open_temp()?;
 
         // The value lands in a flushed table, then gets deleted afterward with nothing to supersede
         // it. Only a tombstone carried into the reopened map can shadow the stale value still
         // sitting in that table.
-        let store = Store::open(&path)?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.flush()?;
         store.delete(b"a")?;
@@ -621,10 +618,8 @@ mod tests {
 
     #[test]
     fn flush_truncates_the_wal() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("wal.log");
+        let (_dir, path, store) = open_temp()?;
 
-        let store = Store::open(&path)?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.flush()?;
 
@@ -635,13 +630,11 @@ mod tests {
 
     #[test]
     fn reopening_after_flush_reads_the_value_from_the_reloaded_table() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("wal.log");
+        let (_dir, path, store) = open_temp()?;
 
         // With the WAL truncated by the flush, the only durable copy of `a` is in the reloaded
         // table, so this exercises the SSTable read path rather than being shadowed by a
         // WAL-replayed map
-        let store = Store::open(&path)?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.flush()?;
         drop(store);
@@ -654,13 +647,11 @@ mod tests {
 
     #[test]
     fn a_flushed_tombstone_shadows_an_older_flushed_value_across_reopen() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("wal.log");
+        let (_dir, path, store) = open_temp()?;
 
         // Both the value and the delete that shadows it get flushed (and their WAL records
         // truncated), so this relies entirely on newest entries shadowing older ones for reloaded
         // tables, not on any tombstone surviving in the WAL
-        let store = Store::open(&path)?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.flush()?;
         store.delete(b"a")?;
@@ -675,7 +666,7 @@ mod tests {
 
     #[test]
     fn compact_of_no_tables_is_a_no_op() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
         store.compact()?;
         assert_eq!(store.get(b"a")?, None);
         Ok(())
@@ -683,7 +674,7 @@ mod tests {
 
     #[test]
     fn compact_merges_tables_into_one_with_correct_values() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
 
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.flush()?;
@@ -720,7 +711,7 @@ mod tests {
 
     #[test]
     fn compact_drops_tombstones_for_fully_shadowed_keys() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
 
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.flush()?;
@@ -739,7 +730,7 @@ mod tests {
 
     #[test]
     fn compact_lets_a_newer_value_survive_an_older_tombstone() -> io::Result<()> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
 
         // The tombstone lands in the older table, the real value in the newer one, confirming that
         // a live value isn't dropped just because an older table holds a delete for the same key
@@ -763,7 +754,7 @@ mod tests {
     fn concurrent_reader_never_observes_a_partially_applied_batch() -> io::Result<()> {
         const ITERATIONS: u32 = 200;
 
-        let (_dir, store) = open_temp()?;
+        let (_dir, _, store) = open_temp()?;
         let shared = Arc::new(store);
 
         let writer = {
