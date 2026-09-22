@@ -102,6 +102,17 @@ impl Wal {
         self.file.sync_data()
     }
 
+    /// Discards every record in the log, `fsync`ing before returning. Meant to be called once the
+    /// state the log represents has been durably written elsewhere (e.g. to a flushed SSTable).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the truncation or `fsync` fails.
+    pub(crate) fn truncate(&self) -> io::Result<()> {
+        self.file.set_len(0)?;
+        self.file.sync_data()
+    }
+
     /// Reads the rest of a record after its leading tag, including the op count, that many ops, and
     /// the trailing checksum. Verifies the checksum against everything read (including `tag`)
     /// before the ops are returned.
@@ -158,6 +169,38 @@ mod tests {
         let map = Wal::open(&path)?.replay()?;
         assert_eq!(map.get(b"a".as_slice()), Some(&Op::Delete(b"a".to_vec())));
         assert_eq!(map.get(b"b".as_slice()), Some(&Op::Put(b"b".to_vec(), b"3".to_vec())));
+
+        Ok(())
+    }
+
+    #[test]
+    fn truncate_clears_the_log() -> io::Result<()> {
+        let (_dir, path) = open_temp()?;
+
+        let mut wal = Wal::open(&path)?;
+        wal.append(&[Op::Put(b"a".to_vec(), b"1".to_vec())])?;
+        wal.truncate()?;
+        drop(wal);
+
+        assert_eq!(fs::metadata(&path)?.len(), 0);
+        assert!(Wal::open(&path)?.replay()?.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn appending_after_truncate_is_replayed_correctly() -> io::Result<()> {
+        let (_dir, path) = open_temp()?;
+
+        let mut wal = Wal::open(&path)?;
+        wal.append(&[Op::Put(b"a".to_vec(), b"1".to_vec())])?;
+        wal.truncate()?;
+        wal.append(&[Op::Put(b"b".to_vec(), b"2".to_vec())])?;
+        drop(wal);
+
+        let map = Wal::open(&path)?.replay()?;
+        assert_eq!(map.get(b"a".as_slice()), None);
+        assert_eq!(map.get(b"b".as_slice()), Some(&Op::Put(b"b".to_vec(), b"2".to_vec())));
 
         Ok(())
     }

@@ -10,26 +10,12 @@ use {
     },
 };
 
-/// An ordered key-value store, durable via a write-ahead log and safe to share across threads (e.g.
-/// via `Arc<Store>`).
-///
-/// Keys are ordered byte-lexicographically. Every write is appended to the log and `fsync`'d before
-/// it is applied to the in-memory map, and the log is replayed on `open` to recover the map after a
-/// crash.
+/// A byte-lexicographically ordered key-value store, durable via a write-ahead log and SSTables,
+/// and safe to share across threads (e.g. via `Arc<Store>`).
 ///
 /// Reads (`get`/`scan`) may run concurrently with each other, while a write
 /// (`put`/`delete`/`write`/`flush`) holds an exclusive lock for the whole operation, so a
 /// concurrent reader never observes a partially applied batch.
-///
-/// `flush` writes the current in-memory state out as an immutable SSTable and clears the
-/// in-memory map. `get`/`scan` check the map first, then each flushed table newest to oldest, so a
-/// more recent value or tombstone always shadows an older one. `flush` is explicitly triggered by
-/// the caller for now, not automatic.
-///
-/// `open` reloads every SSTable left over from a prior run alongside replaying the WAL, so a
-/// flushed table survives a restart. The WAL is never truncated, so its full history is still
-/// replayed into the map on every `open`, which is redundant with the reloaded tables but not
-/// incorrect.
 pub struct Store {
     inner: RwLock<Inner>,
 }
@@ -99,6 +85,10 @@ impl WriteBatch {
 }
 
 impl Store {
+    /// Opens the store at `path`, creating a new write-ahead log there if none exists yet. Recovers
+    /// durable state by replaying the log and reloading every SSTable left over from a prior run,
+    /// so a flushed table and any write since survive a restart.
+    ///
     /// # Errors
     ///
     /// Returns `Err` if the write-ahead log can't be opened or its contents can't be replayed (I/O
@@ -138,6 +128,8 @@ impl Store {
         })
     }
 
+    /// Inserts `key`, or overwrites its value if already present.
+    ///
     /// # Errors
     ///
     /// Returns `Err` if the write-ahead log append or its `fsync` fails, or if the internal lock
@@ -146,6 +138,9 @@ impl Store {
         self.write(WriteBatch::new().put(key, value))
     }
 
+    /// Retrieves the value most recently associated with `key`, or `None` if it was never present
+    /// or most recently deleted.
+    ///
     /// # Errors
     ///
     /// Returns `Err` if the internal lock is poisoned by a prior panic.
@@ -156,6 +151,9 @@ impl Store {
             .map(|inner| inner.look_up(key))
     }
 
+    /// Deletes `key`, returning its previous value if it had one. Appended to the write-ahead log
+    /// and `fsync`'d before applied to the in-memory map, so it's durable once this returns.
+    ///
     /// # Errors
     ///
     /// Returns `Err` if the write-ahead log append or its `fsync` fails, or if the internal lock
@@ -171,8 +169,9 @@ impl Store {
         Ok(previous)
     }
 
-    /// Applies every operation in `batch` as a single atomic, durable unit. The lock is held for
-    /// the whole batch, so a concurrent reader never observes a partially applied batch.
+    /// Applies every operation in `batch` as a single atomic, durable unit that is appended to the
+    /// write-ahead log and `fsync`'d as one record, then applied to the in-memory map. The lock is
+    /// held for the whole batch, so a concurrent reader never observes a partially applied batch.
     ///
     /// # Errors
     ///
@@ -195,7 +194,7 @@ impl Store {
     }
 
     /// Returns every live entry in `[start, end)` in key order, merged across the in-memory map
-    /// and every flushed table.
+    /// and every flushed table, with the newest entries taking priority.
     ///
     /// # Errors
     ///
@@ -223,14 +222,16 @@ impl Store {
             .collect())
     }
 
-    /// Writes the current in-memory state out as a new, immutable SSTable and clears the in-memory
-    /// map. A no-op if the map is empty. The lock is held for the whole operation (including the
-    /// file write), so this blocks concurrent reads and writes until it completes.
+    /// If the in-memory map is not empty, writes the current in-memory state out as a new,
+    /// immutable SSTable, then truncates the WAL and clears the map. The lock is held for the whole
+    /// operation (including the file write), so this blocks concurrent reads and writes until it
+    /// completes.
     ///
     /// # Errors
     ///
-    /// Returns `Err` if the table can't be written, if the store has flushed more tables than a
-    /// `usize` can count, or if the internal lock is poisoned by a prior panic.
+    /// Returns `Err` if the table can't be written, if the WAL can't be truncated, if the store has
+    /// flushed more tables than a `usize` can count, or if the internal lock is poisoned by a prior
+    /// panic.
     pub fn flush(&self) -> io::Result<()> {
         let mut inner = self.inner.write().map_err(poisoned)?;
 
@@ -238,9 +239,13 @@ impl Store {
             return Ok(());
         }
 
+        // Write the table first, so if the table write succeeds but the WAL truncation fails, the
+        // WAL is left holding records that are now redundant with the new table rather than any
+        // data loss
         let path = inner.next_sstable_path()?;
         SsTable::write(&path, &inner.map.values().cloned().collect::<Vec<_>>())?;
         inner.sstables.push(SsTable::open(&path)?);
+        inner.wal.truncate()?;
         inner.map.clear();
         drop(inner);
 
@@ -606,6 +611,60 @@ mod tests {
         store.put(b"a".to_vec(), b"1".to_vec())?;
         store.flush()?;
         store.delete(b"a")?;
+        drop(store);
+
+        let reopened = Store::open(&path)?;
+        assert_eq!(reopened.get(b"a")?, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn flush_truncates_the_wal() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wal.log");
+
+        let store = Store::open(&path)?;
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.flush()?;
+
+        assert_eq!(fs::metadata(&path)?.len(), 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_after_flush_reads_the_value_from_the_reloaded_table() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wal.log");
+
+        // With the WAL truncated by the flush, the only durable copy of `a` is in the reloaded
+        // table, so this exercises the SSTable read path rather than being shadowed by a
+        // WAL-replayed map
+        let store = Store::open(&path)?;
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.flush()?;
+        drop(store);
+
+        let reopened = Store::open(&path)?;
+        assert_eq!(reopened.get(b"a")?, Some(b"1".to_vec()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_flushed_tombstone_shadows_an_older_flushed_value_across_reopen() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wal.log");
+
+        // Both the value and the delete that shadows it get flushed (and their WAL records
+        // truncated), so this relies entirely on newest entries shadowing older ones for reloaded
+        // tables, not on any tombstone surviving in the WAL
+        let store = Store::open(&path)?;
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.flush()?;
+        store.delete(b"a")?;
+        store.flush()?;
         drop(store);
 
         let reopened = Store::open(&path)?;
