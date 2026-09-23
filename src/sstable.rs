@@ -1,6 +1,6 @@
 use {
     crate::{
-        WithChecksum as _, compare_checksums,
+        Mutate as _, WithChecksum as _, compare_checksums,
         framing::{self, Op},
         read_u32_le,
     },
@@ -39,15 +39,15 @@ impl SsTable {
     pub(crate) fn write(path: impl AsRef<Path>, entries: &[Op]) -> io::Result<()> {
         let payload = entries
             .iter()
-            .try_fold(Vec::new(), |mut acc, op| {
-                acc.extend(op.framed_bytes()?);
-                io::Result::Ok(acc)
+            .try_fold(Vec::new(), |acc, op| {
+                acc.try_mutate(|a| op.framed_bytes().map(|framed| a.extend(framed)))
             })?
             .with_checksum();
 
-        let mut file = File::create(path)?;
-        file.write_all(&payload)?;
-        file.sync_data()
+        File::create(path)?
+            .try_mutate(|f| f.write_all(&payload))?
+            .try_mutate(|f| f.sync_data())
+            .map(|_| ())
     }
 
     /// Opens the table at `path`, verifying its checksum and parsing every entry into memory.
@@ -212,11 +212,14 @@ mod tests {
         let (_dir, path) = temp_path()?;
         SsTable::write(&path, &[Op::Put(b"a".to_vec(), b"1".to_vec())])?;
 
-        let mut bytes = fs::read(&path)?;
-        if let Some(byte) = bytes.first_mut() {
-            *byte ^= 0xFF;
-        }
-        fs::write(&path, &bytes)?;
+        fs::write(
+            &path,
+            fs::read(&path)?.mutate(|bytes| {
+                if let Some(byte) = bytes.first_mut() {
+                    *byte ^= 0xFF;
+                }
+            }),
+        )?;
 
         assert_matches!(SsTable::open(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData);
 

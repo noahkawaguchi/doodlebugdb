@@ -1,5 +1,5 @@
 use {
-    crate::read_u32_le,
+    crate::{Mutate as _, read_u32_le},
     std::{
         io::{self, Read},
         iter,
@@ -56,8 +56,7 @@ impl Op {
 
 /// Reads a single tagged op, folding its bytes into `checksum`.
 pub(crate) fn read_op(reader: &mut impl Read, checksum: &mut u32) -> io::Result<Op> {
-    let mut tag = [0u8; 1];
-    reader.read_exact(&mut tag)?;
+    let tag = [0u8; 1].try_mutate(|t| reader.read_exact(t))?;
     *checksum = crc32c::crc32c_append(*checksum, &tag);
 
     let key = read_frame(reader, checksum)?;
@@ -85,8 +84,7 @@ fn read_frame(reader: &mut impl Read, checksum: &mut u32) -> io::Result<Vec<u8>>
         .try_into()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    let mut buf = vec![0u8; len_usize];
-    reader.read_exact(&mut buf)?;
+    let buf = vec![0u8; len_usize].try_mutate(|b| reader.read_exact(b))?;
     *checksum = crc32c::crc32c_append(*checksum, &buf);
 
     Ok(buf)

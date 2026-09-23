@@ -1,5 +1,5 @@
 use {
-    crate::{framing::Op, sstable::SsTable, wal::Wal},
+    crate::{Mutate as _, framing::Op, sstable::SsTable, wal::Wal},
     itertools::Itertools as _,
     std::{
         collections::BTreeMap,
@@ -47,8 +47,11 @@ impl Inner {
 
     /// Creates a path to use for the next flushed SSTable, then advances the ID counter.
     fn next_sstable_path(&mut self) -> io::Result<PathBuf> {
-        let mut path = self.base_path.as_os_str().to_owned();
-        path.push(format!(".sst.{}", self.next_sstable_id));
+        let path = self
+            .base_path
+            .as_os_str()
+            .to_owned()
+            .mutate(|p| p.push(format!(".sst.{}", self.next_sstable_id)));
 
         self.next_sstable_id = self
             .next_sstable_id

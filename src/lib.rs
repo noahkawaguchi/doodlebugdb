@@ -8,9 +8,9 @@ mod wal;
 use std::io;
 
 fn read_u32_le(reader: &mut impl io::Read) -> io::Result<u32> {
-    let mut buf = [0u8; size_of::<u32>()];
-    reader.read_exact(&mut buf)?;
-    Ok(u32::from_le_bytes(buf))
+    [0u8; size_of::<u32>()]
+        .try_mutate(|buf| reader.read_exact(buf))
+        .map(u32::from_le_bytes)
 }
 
 /// Verifies that `expected == actual`.
@@ -38,3 +38,22 @@ impl WithChecksum for Vec<u8> {
         self
     }
 }
+
+/// Facilitates isolated mutability during setup or in pipelines, then immutability in the
+/// surrounding scope, without using any intermediate bindings or scopes.
+trait Mutate: Sized {
+    /// Applies `f` to `self` and returns the mutated `self`, allowing the binding to be immutable
+    /// in the surrounding scope.
+    fn mutate(mut self, f: impl FnOnce(&mut Self)) -> Self {
+        f(&mut self);
+        self
+    }
+
+    /// Attempts to apply `f` to `self` and return the mutated `self`, allowing the binding to be
+    /// immutable in the surrounding scope.
+    fn try_mutate<E>(mut self, f: impl FnOnce(&mut Self) -> Result<(), E>) -> Result<Self, E> {
+        f(&mut self).map(|()| self)
+    }
+}
+
+impl<T> Mutate for T {}

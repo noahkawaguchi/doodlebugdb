@@ -138,6 +138,7 @@ impl Wal {
 mod tests {
     use {
         super::*,
+        crate::Mutate as _,
         std::{assert_matches, fs, path::PathBuf},
     };
 
@@ -272,12 +273,15 @@ mod tests {
         // Flip a bit inside the second record's value, keeping the file length unchanged. Unlike
         // a truncated record, the length of the record is correct, so this must be caught by the
         // checksum rather than by running out of bytes to read
-        let mut bytes = fs::read(&path)?;
-        let flip_at = bytes.len().saturating_sub(1 + CHECKSUM_LEN);
-        if let Some(byte) = bytes.get_mut(flip_at) {
-            *byte ^= 0xFF;
-        }
-        fs::write(&path, &bytes)?;
+        fs::write(
+            &path,
+            fs::read(&path)?.mutate(|bytes| {
+                let flip_at = bytes.len().saturating_sub(1 + CHECKSUM_LEN);
+                if let Some(byte) = bytes.get_mut(flip_at) {
+                    *byte ^= 0xFF;
+                }
+            }),
+        )?;
 
         assert_matches!(
             Wal::open(&path)?.replay(),
