@@ -10,6 +10,7 @@ words = [
     "pkgs",
     "rustfmt",
     "rustup",
+    "seqs",
     "sstable",
     "sstables",
     "vecs",

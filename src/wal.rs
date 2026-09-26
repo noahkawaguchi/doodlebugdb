@@ -1,7 +1,7 @@
 use {
     crate::{
         WithChecksum as _, compare_checksums,
-        framing::{self, Op},
+        framing::{self, Entry},
         read_u32_le,
     },
     itertools::Itertools as _,
@@ -23,9 +23,9 @@ const RECORD: u8 = 1;
 /// is discarded, not partially applied. If a complete record's checksum doesn't match its contents,
 /// replay fails with an error.
 ///
-/// - Record framing: `[tag: u8][num_ops: u32 LE][op]*num_ops][checksum: u32 LE]`
-/// - Op framing: `[tag: u8][key_len: u32 LE][key][value_len: u32 LE][value]`
-/// - `DELETE` ops omit the value fields
+/// - Record framing: `[tag: u8][num_ops: u32 LE][entry]*num_ops[checksum: u32 LE]`
+/// - Entry framing: `[seq: u64 LE][tag: u8][key_len: u32 LE][key][value_len: u32 LE][value]`
+/// - `DELETE` entries omit the value fields
 /// - `checksum` is the CRC-32C of every byte of the record from `tag` through the last op
 pub(crate) struct Wal {
     file: File,
@@ -42,11 +42,11 @@ impl Wal {
             .map(|file| Self { file })
     }
 
-    /// Replays every record in the log, in order, producing the final op (value or tombstone) per
-    /// key it represents. A tombstone is kept so a caller merging this against an older data source
-    /// (e.g. a flushed SSTable) can tell "deleted" apart from "never touched" and shadow the older
-    /// source correctly. Meant to be called once, right after `open`.
-    pub(crate) fn replay(&mut self) -> io::Result<BTreeMap<Vec<u8>, Op>> {
+    /// Replays every record in the log, in order, producing the final entry (value or tombstone)
+    /// per key it represents. A tombstone is kept so a caller merging this against an older data
+    /// source (e.g. a flushed SSTable) can tell "deleted" apart from "never touched" and shadow
+    /// the older source correctly. Meant to be called once, right after `open`.
+    pub(crate) fn replay(&mut self) -> io::Result<BTreeMap<Vec<u8>, Entry>> {
         iter::from_fn(|| {
             let mut tag = [0u8; 1];
 
@@ -74,20 +74,20 @@ impl Wal {
             op_vecs
                 .into_iter()
                 .flatten()
-                .map(|op| (op.key().to_vec(), op))
+                .map(|entry| (entry.key().to_vec(), entry))
                 .collect()
         })
     }
 
-    /// Appends `ops` as a single record and `fsync`s it before returning, so the whole group is
+    /// Appends `entries` as a single record and `fsync`s it before returning, so the whole group is
     /// durable together or not at all.
-    pub(crate) fn append(&mut self, ops: &[Op]) -> io::Result<()> {
-        let num_ops =
-            u32::try_from(ops.len()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    pub(crate) fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
+        let num_ops = u32::try_from(entries.len())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-        let framed_ops = ops
+        let framed_ops = entries
             .iter()
-            .map(Op::framed_bytes)
+            .map(Entry::framed_bytes)
             .try_collect::<_, Vec<_>, _>()?
             .into_iter()
             .flatten();
@@ -113,14 +113,14 @@ impl Wal {
         self.file.sync_data()
     }
 
-    /// Reads the rest of a record after its leading tag, including the op count, that many ops, and
-    /// the trailing checksum. Verifies the checksum against everything read (including `tag`)
-    /// before the ops are returned.
-    fn read_record_body(&mut self, tag: u8) -> io::Result<Vec<Op>> {
+    /// Reads the rest of a record after its leading tag, including the op count, that many entries,
+    /// and the trailing checksum. Verifies the checksum against everything read (including `tag`)
+    /// before the entries are returned.
+    fn read_record_body(&mut self, tag: u8) -> io::Result<Vec<Entry>> {
         let num_ops = read_u32_le(&mut self.file)?;
         let mut checksum = crc32c::crc32c_append(crc32c::crc32c(&[tag]), &num_ops.to_le_bytes());
 
-        let ops = iter::repeat_with(|| framing::read_op(&mut self.file, &mut checksum))
+        let entries = iter::repeat_with(|| framing::read_entry(&mut self.file, &mut checksum))
             .take(
                 num_ops
                     .try_into()
@@ -130,7 +130,7 @@ impl Wal {
 
         compare_checksums(read_u32_le(&mut self.file)?, checksum, "WAL")?;
 
-        Ok(ops)
+        Ok(entries)
     }
 }
 
@@ -162,14 +162,14 @@ mod tests {
         let (_dir, path) = open_temp()?;
 
         let mut wal = Wal::open(&path)?;
-        wal.append(&[Op::Put(b"a".to_vec(), b"1".to_vec())])?;
-        wal.append(&[Op::Put(b"b".to_vec(), b"2".to_vec()), Op::Delete(b"a".to_vec())])?;
-        wal.append(&[Op::Put(b"b".to_vec(), b"3".to_vec())])?;
+        wal.append(&[Entry::put(0, b"a", b"1")])?;
+        wal.append(&[Entry::put(1, b"b", b"2"), Entry::delete(2, b"a")])?;
+        wal.append(&[Entry::put(3, b"b", b"3")])?;
         drop(wal);
 
         let map = Wal::open(&path)?.replay()?;
-        assert_eq!(map.get(b"a".as_slice()), Some(&Op::Delete(b"a".to_vec())));
-        assert_eq!(map.get(b"b".as_slice()), Some(&Op::Put(b"b".to_vec(), b"3".to_vec())));
+        assert_eq!(map.get(b"a".as_slice()), Some(&Entry::delete(2, b"a")));
+        assert_eq!(map.get(b"b".as_slice()), Some(&Entry::put(3, b"b", b"3")));
 
         Ok(())
     }
@@ -179,7 +179,7 @@ mod tests {
         let (_dir, path) = open_temp()?;
 
         let mut wal = Wal::open(&path)?;
-        wal.append(&[Op::Put(b"a".to_vec(), b"1".to_vec())])?;
+        wal.append(&[Entry::put(0, b"a", b"1")])?;
         wal.truncate()?;
         drop(wal);
 
@@ -194,14 +194,14 @@ mod tests {
         let (_dir, path) = open_temp()?;
 
         let mut wal = Wal::open(&path)?;
-        wal.append(&[Op::Put(b"a".to_vec(), b"1".to_vec())])?;
+        wal.append(&[Entry::put(0, b"a", b"1")])?;
         wal.truncate()?;
-        wal.append(&[Op::Put(b"b".to_vec(), b"2".to_vec())])?;
+        wal.append(&[Entry::put(1, b"b", b"2")])?;
         drop(wal);
 
         let map = Wal::open(&path)?.replay()?;
         assert_eq!(map.get(b"a".as_slice()), None);
-        assert_eq!(map.get(b"b".as_slice()), Some(&Op::Put(b"b".to_vec(), b"2".to_vec())));
+        assert_eq!(map.get(b"b".as_slice()), Some(&Entry::put(1, b"b", b"2")));
 
         Ok(())
     }
@@ -218,12 +218,12 @@ mod tests {
         let mut expected = BTreeMap::new();
 
         for batch in [
-            vec![Op::Put(b"a".to_vec(), b"1".to_vec())],
-            vec![Op::Put(b"b".to_vec(), b"2".to_vec()), Op::Delete(b"a".to_vec())],
-            vec![Op::Put(b"c".to_vec(), b"3".to_vec())],
+            vec![Entry::put(0, b"a", b"1")],
+            vec![Entry::put(1, b"b", b"2"), Entry::delete(2, b"a")],
+            vec![Entry::put(3, b"c", b"3")],
         ] {
-            for op in &batch {
-                expected.insert(op.key().to_vec(), op.clone());
+            for entry in &batch {
+                expected.insert(entry.key().to_vec(), entry.clone());
             }
 
             wal.append(&batch)?;
@@ -266,8 +266,8 @@ mod tests {
         let (_dir, path) = open_temp()?;
 
         let mut wal = Wal::open(&path)?;
-        wal.append(&[Op::Put(b"a".to_vec(), b"1".to_vec())])?;
-        wal.append(&[Op::Put(b"b".to_vec(), b"2".to_vec())])?;
+        wal.append(&[Entry::put(0, b"a", b"1")])?;
+        wal.append(&[Entry::put(1, b"b", b"2")])?;
         drop(wal);
 
         // Flip a bit inside the second record's value, keeping the file length unchanged. Unlike
@@ -301,16 +301,13 @@ mod tests {
         // leaves a record's length fields intact.
 
         /// Byte offset of the first op's `value_len` field within the record:
-        /// tag (1) + `num_ops` (4) + op tag (1) + `key_len` (4) + key (b"a", 1 byte) = 11
-        const VALUE_LEN_OFFSET: usize = 1 + 4 + 1 + 4 + 1;
+        /// tag (1) + `num_ops` (4) + seq (8) + op tag (1) + `key_len` (4) + key (b"a", 1 byte) = 19
+        const VALUE_LEN_OFFSET: usize = 1 + 4 + 8 + 1 + 4 + 1;
 
         let (_dir, path) = open_temp()?;
 
         let mut wal = Wal::open(&path)?;
-        wal.append(&[
-            Op::Put(b"a".to_vec(), b"1".to_vec()),
-            Op::Put(b"b".to_vec(), b"2".to_vec()),
-        ])?;
+        wal.append(&[Entry::put(0, b"a", b"1"), Entry::put(1, b"b", b"2")])?;
         drop(wal);
 
         let mut bytes = fs::read(&path)?;

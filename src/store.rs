@@ -1,5 +1,10 @@
 use {
-    crate::{Mutate as _, framing::Op, sstable::SsTable, wal::Wal},
+    crate::{
+        Mutate as _,
+        framing::{Entry, Op},
+        sstable::SsTable,
+        wal::Wal,
+    },
     itertools::Itertools as _,
     std::{
         collections::BTreeMap,
@@ -21,12 +26,15 @@ pub struct Store {
 }
 
 struct Inner {
-    map: BTreeMap<Vec<u8>, Op>,
+    map: BTreeMap<Vec<u8>, Entry>,
     wal: Wal,
     /// Flushed SSTables, oldest first.
     sstables: Vec<SsTable>,
     base_path: PathBuf,
     next_sstable_id: usize,
+    /// The sequence number to assign to the next written op. Every op already in the store has a
+    /// lower one.
+    next_seq: u64,
 }
 
 impl Inner {
@@ -41,8 +49,37 @@ impl Inner {
                     .rev()
                     .find_map(|sstable| sstable.get(key))
             })
-            .and_then(Op::value)
+            .and_then(|entry| entry.op.value())
             .map(<[_]>::to_vec)
+    }
+
+    /// Assigns each of `ops` the next sequence number in order, appends them to the WAL as a single
+    /// record, then applies them to the in-memory map.
+    fn apply(&mut self, ops: Vec<Op>) -> io::Result<()> {
+        let start_seq = self.next_seq;
+
+        let end_seq = u64::try_from(ops.len())
+            .ok()
+            .and_then(|len| start_seq.checked_add(len))
+            .ok_or_else(|| io::Error::other("Sequence number overflowed"))?;
+
+        let entries = (start_seq..end_seq)
+            .zip(ops)
+            .map(|(seq, op)| Entry { seq, op })
+            .collect::<Vec<_>>();
+
+        // Advance before appending, so if the append fails partway through, these sequence numbers
+        // are never reused by a later write
+        self.next_seq = end_seq;
+
+        self.wal.append(&entries)?;
+        self.map.extend(
+            entries
+                .into_iter()
+                .map(|entry| (entry.key().to_vec(), entry)),
+        );
+
+        Ok(())
     }
 
     /// Creates a path to use for the next flushed SSTable, then advances the ID counter.
@@ -115,10 +152,24 @@ impl Store {
             .transpose()?
             .unwrap_or_default();
 
-        let sstables = sstable_paths
+        let sstables: Vec<_> = sstable_paths
             .into_iter()
             .map(|(_, sstable_path)| SsTable::open(sstable_path))
             .try_collect()?;
+
+        // The WAL is truncated after every flush, so the highest sequence number issued so far may
+        // only survive in a table
+        let next_seq = map
+            .values()
+            .map(|entry| entry.seq)
+            .chain(sstables.iter().filter_map(SsTable::max_seq))
+            .max()
+            .map(|max| {
+                max.checked_add(1)
+                    .ok_or_else(|| io::Error::other("Sequence number overflowed"))
+            })
+            .transpose()?
+            .unwrap_or_default();
 
         Ok(Self {
             inner: RwLock::new(Inner {
@@ -127,6 +178,7 @@ impl Store {
                 sstables,
                 base_path: path.as_ref().to_path_buf(),
                 next_sstable_id,
+                next_seq,
             }),
         })
     }
@@ -165,8 +217,7 @@ impl Store {
         let mut inner = self.inner.write().map_err(poisoned)?;
         let previous = inner.look_up(key);
 
-        inner.wal.append(&[Op::Delete(key.to_vec())])?;
-        inner.map.insert(key.to_vec(), Op::Delete(key.to_vec()));
+        inner.apply(vec![Op::Delete(key.to_vec())])?;
         drop(inner);
 
         Ok(previous)
@@ -182,18 +233,10 @@ impl Store {
     /// is poisoned by a prior panic. On error, none of the batch's operations are applied.
     pub fn write(&self, batch: WriteBatch) -> io::Result<()> {
         if batch.ops.is_empty() {
-            return Ok(());
+            Ok(())
+        } else {
+            self.inner.write().map_err(poisoned)?.apply(batch.ops)
         }
-
-        let mut inner = self.inner.write().map_err(poisoned)?;
-        inner.wal.append(&batch.ops)?;
-        inner
-            .map
-            .extend(batch.ops.into_iter().map(|op| (op.key().to_vec(), op)));
-
-        drop(inner);
-
-        Ok(())
     }
 
     /// Returns every live entry in `[start, end)` in key order, merged across the in-memory map
@@ -212,12 +255,12 @@ impl Store {
             .sstables
             .iter()
             .flat_map(|sstable| sstable.scan(start, end))
-            .map(|op| (op.key().to_vec(), op.clone()))
+            .map(|entry| (entry.key().to_vec(), entry.op.clone()))
             .chain(
                 inner
                     .map
                     .range((Bound::Included(start.to_vec()), Bound::Excluded(end.to_vec())))
-                    .map(|(key, op)| (key.clone(), op.clone())),
+                    .map(|(key, entry)| (key.clone(), entry.op.clone())),
             )
             .collect::<BTreeMap<_, _>>()
             .into_iter()
@@ -276,11 +319,14 @@ impl Store {
         let merged = inner
             .sstables
             .iter()
-            .flat_map(IntoIterator::into_iter) // Merge all old SSTables
-            .map(|op| (op.key().to_vec(), op.clone()))
-            .collect::<BTreeMap<_, _>>() // Older ops with the same key are shadowed by newer ops
+            // Merge all old SSTables
+            .flat_map(IntoIterator::into_iter)
+            .map(|entry| (entry.key().to_vec(), entry.clone()))
+            // Older ops with the same key are shadowed by newer ops
+            .collect::<BTreeMap<_, _>>()
             .into_values()
-            .filter(|op| matches!(op, Op::Put(..))) // No need to keep tombstone-only entries
+            // No need to keep tombstone-only entries
+            .filter(|entry| matches!(entry.op, Op::Put(..)))
             .collect::<Vec<_>>();
 
         let compacted = (!merged.is_empty())
@@ -749,6 +795,76 @@ mod tests {
             1,
             "A live value should survive compaction as one table"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn batch_ops_get_consecutive_seqs_in_batch_order() -> io::Result<()> {
+        let (_dir, _, store) = open_temp()?;
+
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.write(
+            WriteBatch::new()
+                .put(b"b", b"2")
+                .delete(b"a")
+                .put(b"c", b"3"),
+        )?;
+
+        let inner = store.inner.read().map_err(poisoned)?;
+
+        // The map iterates in key order (a, b, c), not write order
+        assert_eq!(
+            inner
+                .map
+                .values()
+                .map(|entry| entry.seq)
+                .collect::<Vec<_>>(),
+            [2, 1, 3]
+        );
+        assert_eq!(inner.next_seq, 4);
+
+        Ok(())
+    }
+
+    #[test]
+    fn next_seq_is_recovered_from_the_wal() -> io::Result<()> {
+        let (_dir, path, store) = open_temp()?;
+
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.put(b"b".to_vec(), b"2".to_vec())?;
+        drop(store);
+
+        assert_eq!(Store::open(&path)?.inner.read().map_err(poisoned)?.next_seq, 2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn next_seq_is_recovered_from_sstables_after_the_wal_is_truncated() -> io::Result<()> {
+        let (_dir, path, store) = open_temp()?;
+
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.put(b"b".to_vec(), b"2".to_vec())?;
+        store.flush()?;
+        drop(store);
+
+        assert_eq!(Store::open(&path)?.inner.read().map_err(poisoned)?.next_seq, 2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn next_seq_is_recovered_from_the_wal_and_sstables_together() -> io::Result<()> {
+        let (_dir, path, store) = open_temp()?;
+
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.flush()?;
+        store.put(b"b".to_vec(), b"2".to_vec())?;
+        store.put(b"c".to_vec(), b"3".to_vec())?;
+        drop(store);
+
+        assert_eq!(Store::open(&path)?.inner.read().map_err(poisoned)?.next_seq, 3);
 
         Ok(())
     }

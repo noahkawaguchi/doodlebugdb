@@ -13,6 +13,12 @@ fn read_u32_le(reader: &mut impl io::Read) -> io::Result<u32> {
         .map(u32::from_le_bytes)
 }
 
+fn read_u64_le(reader: &mut impl io::Read) -> io::Result<u64> {
+    [0u8; size_of::<u64>()]
+        .try_mutate(|buf| reader.read_exact(buf))
+        .map(u64::from_le_bytes)
+}
+
 /// Verifies that `expected == actual`.
 ///
 /// # Errors
