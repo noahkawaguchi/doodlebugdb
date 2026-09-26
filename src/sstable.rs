@@ -2,13 +2,14 @@ use {
     crate::{
         Mutate as _, WithChecksum as _, compare_checksums,
         framing::{self, Entry},
-        read_u32_le,
+        read_u32_le, read_u64_le,
     },
     itertools::Itertools as _,
     std::{
+        error::Error,
         fs::{self, File},
-        io::{self, Cursor, Write as _},
-        iter,
+        io::{self, Cursor, Read, Write as _},
+        iter, mem,
         path::{Path, PathBuf},
         slice,
     },
@@ -16,73 +17,121 @@ use {
 
 const CHECKSUM_LEN: usize = size_of::<u32>();
 
-/// An immutable, sorted, on-disk table of key-value entries, checksummed as a whole and verified
-/// once at `open`, then held in memory for the table's lifetime.
+/// A data block is closed once it holds at least this many bytes of entries, so a block can exceed
+/// it by up to one entry.
+const BLOCK_TARGET_LEN: usize = 4096;
+
+/// Identifies a file as an SSTable. Written last, so a table torn before its footer was fully
+/// written is rejected before any other field is trusted.
+const MAGIC: u64 = 0xD00D_1EB0_6DB5_57AB;
+
+/// Bumped whenever the file format changes, so a table in an older format is rejected clearly
+/// rather than misparsed.
+const FORMAT_VERSION: u32 = 1;
+
+/// The length of the footer's checksummed fields: `index_offset`, `index_len`, `max_seq`, and
+/// `version`.
+const FOOTER_FIELDS_LEN: usize =
+    size_of::<u64>() + size_of::<u32>() + size_of::<u64>() + size_of::<u32>();
+
+/// The length of the whole footer: its fields, their checksum, and the magic number.
+const FOOTER_LEN: usize = FOOTER_FIELDS_LEN + CHECKSUM_LEN + size_of::<u64>();
+
+/// An immutable, sorted, on-disk table of key-value entries, split into checksummed blocks that are
+/// all verified at `open`, then held in memory for the table's lifetime.
 ///
-/// - File framing: `[entry]*[checksum: u32 LE]`
+/// - File framing: `[data block]*[index block][footer]`
+/// - Data block framing: `[entry]*[checksum: u32 LE]`
 /// - Entry framing: `[seq: u64 LE][tag: u8][key_len: u32 LE][key][value_len: u32 LE][value]`
 /// - `DELETE` entries (tombstones) omit the value fields
-/// - `checksum` is the CRC-32C of every entry byte in the file
+/// - Index block framing: `[block handle]*[checksum: u32 LE]`, with one handle per data block, in
+///   order
+/// - Block handle framing: `[last_key_len: u32 LE][last_key][offset: u64 LE][len: u32 LE]`, where
+///   `offset` and `len` span the whole data block, including its checksum
+/// - Footer framing: `[index_offset: u64 LE][index_len: u32 LE][max_seq: u64 LE][version: u32
+///   LE][checksum: u32 LE][magic: u64 LE]`
+/// - Each `checksum` is the CRC-32C of every preceding byte in its block or footer
 #[cfg_attr(test, derive(Debug))]
 pub(crate) struct SsTable {
     path: PathBuf,
     entries: Vec<Entry>,
+    max_seq: u64,
 }
 
 impl SsTable {
-    /// Writes `entries` (must already be sorted by key) to a new file at `path`, `fsync`ing before
-    /// returning.
+    /// Writes `entries` (must be nonempty and already sorted by key) to a new file at `path`,
+    /// `fsync`ing before returning.
     ///
     /// # Errors
     ///
-    /// Returns `Err` if the file can't be created or the write/`fsync` fails.
+    /// Returns `Err` if `entries` is empty, if the table is too large for its offsets and lengths
+    /// to fit their fields, or if the file can't be created or the write/`fsync` fails.
     pub(crate) fn write(path: impl AsRef<Path>, entries: &[Entry]) -> io::Result<()> {
-        let payload = entries
+        let max_seq = entries
             .iter()
-            .try_fold(Vec::new(), |acc, entry| {
-                acc.try_mutate(|a| entry.framed_bytes().map(|framed| a.extend(framed)))
-            })?
-            .with_checksum();
+            .map(|entry| entry.seq)
+            .max()
+            .ok_or_else(|| invalid_input("Can't write an empty SSTable"))?;
+
+        let mut file_bytes = Vec::new();
+        let mut index = Vec::new();
+        let mut block = Vec::new();
+
+        for (position, entry) in entries.iter().with_position() {
+            block.extend(entry.framed_bytes()?);
+
+            // Close the block once it's full, or once there are no entries left to fill it
+            if block.len() >= BLOCK_TARGET_LEN || position.is_last() {
+                let block_bytes = mem::take(&mut block).with_checksum();
+
+                let handle = BlockHandle {
+                    last_key: entry.key().to_vec(),
+                    offset: u64::try_from(file_bytes.len()).map_err(invalid_input)?,
+                    len: u32::try_from(block_bytes.len()).map_err(invalid_input)?,
+                };
+
+                index.extend(handle.framed_bytes()?);
+                file_bytes.extend(block_bytes);
+            }
+        }
+
+        let index_bytes = index.with_checksum();
+
+        let footer = Footer {
+            index_offset: u64::try_from(file_bytes.len()).map_err(invalid_input)?,
+            index_len: u32::try_from(index_bytes.len()).map_err(invalid_input)?,
+            max_seq,
+        };
+
+        file_bytes.extend(index_bytes);
+        file_bytes.extend(footer.to_bytes());
 
         File::create(path)?
-            .try_mutate(|f| f.write_all(&payload))?
+            .try_mutate(|f| f.write_all(&file_bytes))?
             .try_mutate(|f| f.sync_data())
             .map(|_| ())
     }
 
-    /// Opens the table at `path`, verifying its checksum and parsing every entry into memory.
+    /// Opens the table at `path`, verifying its footer, its index, and every data block, and
+    /// parsing every entry into memory.
     ///
     /// # Errors
     ///
-    /// Returns `Err` if the file can't be read, is too short to contain a checksum, or its
-    /// checksum doesn't match its contents.
+    /// Returns `Err` if the file can't be read, if its footer is missing, torn, or from an
+    /// unsupported format version, if any checksum doesn't match, or if the index doesn't match the
+    /// blocks it points to.
     pub(crate) fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let bytes = fs::read(&path)?;
+        let file_bytes = fs::read(&path)?;
+        let footer = Footer::parse(&file_bytes)?;
 
-        let payload_len = bytes
-            .len()
-            .checked_sub(CHECKSUM_LEN)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "SSTable is too short to contain a checksum",
-                )
-            })?
-            .try_into()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let entries = footer
+            .read_index(&file_bytes)?
+            .iter()
+            .map(|handle| handle.read_block(&file_bytes))
+            .flatten_ok()
+            .try_collect()?;
 
-        let mut cursor = Cursor::new(bytes);
-        let mut checksum = 0u32;
-
-        let entries = iter::from_fn(|| {
-            (cursor.position() < payload_len)
-                .then(|| framing::read_entry(&mut cursor, &mut checksum))
-        })
-        .try_collect()?;
-
-        compare_checksums(read_u32_le(&mut cursor)?, checksum, "SSTable")?;
-
-        Ok(Self { path: path.as_ref().to_path_buf(), entries })
+        Ok(Self { path: path.as_ref().to_path_buf(), entries, max_seq: footer.max_seq })
     }
 
     /// The path this table was opened from, e.g. so a compaction can remove the file once its
@@ -95,8 +144,8 @@ impl SsTable {
         self.entries.iter().find(|entry| entry.key() == key)
     }
 
-    /// Returns the highest sequence number of any entry in this table, or `None` if it's empty.
-    pub(crate) fn max_seq(&self) -> Option<u64> { self.entries.iter().map(|entry| entry.seq).max() }
+    /// Returns the highest sequence number of any entry in this table.
+    pub(crate) const fn max_seq(&self) -> u64 { self.max_seq }
 
     /// Returns every entry (both values and tombstones) in `[start, end)` in key order (by
     /// convention of having been written in key order).
@@ -117,6 +166,170 @@ impl<'a> IntoIterator for &'a SsTable {
     fn into_iter(self) -> Self::IntoIter { self.entries.iter() }
 }
 
+/// Locates a single data block within the file, along with the last key it holds.
+struct BlockHandle {
+    last_key: Vec<u8>,
+    offset: u64,
+    len: u32,
+}
+
+impl BlockHandle {
+    /// Creates an iterator over the bytes of the length-prefixed last key, the offset, and the
+    /// length.
+    fn framed_bytes(&self) -> io::Result<impl Iterator<Item = u8>> {
+        framing::len_prefixed(&self.last_key).map(|key_bytes| {
+            key_bytes
+                .chain(self.offset.to_le_bytes())
+                .chain(self.len.to_le_bytes())
+        })
+    }
+
+    /// Reads a single handle, folding its bytes into `checksum`.
+    fn read(reader: &mut impl Read, checksum: &mut u32) -> io::Result<Self> {
+        let last_key = framing::read_frame(reader, checksum)?;
+
+        let offset = read_u64_le(reader)?;
+        *checksum = crc32c::crc32c_append(*checksum, &offset.to_le_bytes());
+
+        let len = read_u32_le(reader)?;
+        *checksum = crc32c::crc32c_append(*checksum, &len.to_le_bytes());
+
+        Ok(Self { last_key, offset, len })
+    }
+
+    /// Verifies and parses the block this handle points to within `file_bytes`, checking that its
+    /// last entry's key matches the handle's.
+    fn read_block(&self, file_bytes: &[u8]) -> io::Result<Vec<Entry>> {
+        let entries = read_checksummed(
+            file_bytes,
+            self.offset,
+            self.len,
+            "SSTable block",
+            framing::read_entry,
+        )?;
+
+        // Lookups will rely on the index to decide which block could hold a key, so the index must
+        // agree with what each block actually holds
+        (entries.last().map(Entry::key) == Some(self.last_key.as_slice()))
+            .then_some(entries)
+            .ok_or_else(|| invalid_data("SSTable index doesn't match the block it points to"))
+    }
+}
+
+/// The fixed-length trailer of the file, locating the index block and recording table-wide
+/// metadata.
+struct Footer {
+    index_offset: u64,
+    index_len: u32,
+    max_seq: u64,
+}
+
+impl Footer {
+    fn to_bytes(&self) -> Vec<u8> {
+        self.index_offset
+            .to_le_bytes()
+            .into_iter()
+            .chain(self.index_len.to_le_bytes())
+            .chain(self.max_seq.to_le_bytes())
+            .chain(FORMAT_VERSION.to_le_bytes())
+            .collect::<Vec<_>>()
+            .with_checksum()
+            .mutate(|bytes| bytes.extend(MAGIC.to_le_bytes()))
+    }
+
+    /// Parses the footer at the end of `file_bytes`, checking its magic number first, then its
+    /// checksum, then its format version.
+    fn parse(file_bytes: &[u8]) -> io::Result<Self> {
+        let (mut fields, mut trailer) = file_bytes
+            .len()
+            .checked_sub(FOOTER_LEN)
+            .and_then(|start| file_bytes.get(start..))
+            .and_then(|footer| footer.split_at_checked(FOOTER_FIELDS_LEN))
+            .ok_or_else(|| invalid_data("SSTable is too short to contain a footer"))?;
+
+        let checksum = read_u32_le(&mut trailer)?;
+
+        if read_u64_le(&mut trailer)? != MAGIC {
+            return Err(invalid_data("SSTable footer is missing or torn (wrong magic number)"));
+        }
+
+        compare_checksums(checksum, crc32c::crc32c(fields), "SSTable footer")?;
+
+        let index_offset = read_u64_le(&mut fields)?;
+        let index_len = read_u32_le(&mut fields)?;
+        let max_seq = read_u64_le(&mut fields)?;
+        let version = read_u32_le(&mut fields)?;
+
+        if version != FORMAT_VERSION {
+            return Err(invalid_data(format!("Unsupported SSTable format version: {version}")));
+        }
+
+        Ok(Self { index_offset, index_len, max_seq })
+    }
+
+    /// Verifies and parses the index block this footer points to within `file_bytes`.
+    fn read_index(&self, file_bytes: &[u8]) -> io::Result<Vec<BlockHandle>> {
+        read_checksummed(
+            file_bytes,
+            self.index_offset,
+            self.index_len,
+            "SSTable index",
+            BlockHandle::read,
+        )
+    }
+}
+
+/// Reads items with `read_item` from the `len` bytes of `file_bytes` starting at `offset` until
+/// only its trailing checksum is left, then verifies that checksum against every byte read. Since
+/// the items to read should be complete, running out of bytes partway through an item means a
+/// length field is corrupted, so that is reported as invalid data rather than an unexpected EOF.
+fn read_checksummed<'a, T>(
+    file_bytes: &'a [u8],
+    offset: u64,
+    len: u32,
+    location: &str,
+    mut read_item: impl FnMut(&mut Cursor<&'a [u8]>, &mut u32) -> io::Result<T>,
+) -> io::Result<Vec<T>> {
+    let bytes = usize::try_from(offset)
+        .ok()
+        .zip(usize::try_from(len).ok())
+        .and_then(|(start, len_usize)| start.checked_add(len_usize).map(|end| (start, end)))
+        .and_then(|(start, end)| file_bytes.get(start..end))
+        .ok_or_else(|| invalid_data(format!("{location} extends past the end of the file")))?;
+
+    let payload_len = bytes
+        .len()
+        .checked_sub(CHECKSUM_LEN)
+        .ok_or_else(|| invalid_data(format!("{location} is too short to contain a checksum")))
+        .and_then(|len_usize| u64::try_from(len_usize).map_err(invalid_data))?;
+
+    let mut cursor = Cursor::new(bytes);
+    let mut checksum = 0u32;
+
+    iter::from_fn(|| {
+        (cursor.position() < payload_len).then(|| read_item(&mut cursor, &mut checksum))
+    })
+    .try_collect()
+    .and_then(|items| {
+        compare_checksums(read_u32_le(&mut cursor)?, checksum, location).map(|()| items)
+    })
+    .map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            invalid_data(format!("{location} has a corrupted length field"))
+        } else {
+            e
+        }
+    })
+}
+
+fn invalid_data(error: impl Into<Box<dyn Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+fn invalid_input(error: impl Into<Box<dyn Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, error)
+}
+
 #[cfg(test)]
 mod tests {
     use {super::*, std::assert_matches};
@@ -125,6 +338,24 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("table.sst");
         Ok((dir, path))
+    }
+
+    /// Enough entries to span several data blocks.
+    fn many_entries() -> Vec<Entry> {
+        (0..1000u64)
+            .map(|i| Entry::put(i, format!("key{i:04}"), format!("value{i:04}")))
+            .collect()
+    }
+
+    fn flip_byte_at(path: &Path, position: usize) -> io::Result<()> {
+        fs::write(
+            path,
+            fs::read(path)?.mutate(|bytes| {
+                if let Some(byte) = bytes.get_mut(position) {
+                    *byte ^= 0xFF;
+                }
+            }),
+        )
     }
 
     #[test]
@@ -164,16 +395,51 @@ mod tests {
             &[Entry::put(4, b"a", b"1"), Entry::delete(9, b"b"), Entry::put(2, b"c", b"3")],
         )?;
 
-        assert_eq!(SsTable::open(&path)?.max_seq(), Some(9));
+        assert_eq!(SsTable::open(&path)?.max_seq(), 9);
 
         Ok(())
     }
 
     #[test]
-    fn max_seq_of_an_empty_table_is_none() -> io::Result<()> {
+    fn write_rejects_an_empty_table() -> io::Result<()> {
         let (_dir, path) = temp_path()?;
-        SsTable::write(&path, &[])?;
-        assert_eq!(SsTable::open(&path)?.max_seq(), None);
+
+        assert_matches!(
+            SsTable::write(&path, &[]),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn entries_round_trip_across_many_blocks() -> io::Result<()> {
+        let (_dir, path) = temp_path()?;
+        let entries = many_entries();
+        SsTable::write(&path, &entries)?;
+
+        let bytes = fs::read(&path)?;
+        let block_count = Footer::parse(&bytes)?.read_index(&bytes)?.len();
+        assert!(block_count > 1, "Expected multiple blocks, got {block_count}");
+
+        let table = SsTable::open(&path)?;
+        assert_eq!(table.into_iter().cloned().collect::<Vec<_>>(), entries);
+
+        Ok(())
+    }
+
+    #[test]
+    fn get_finds_every_key_across_many_blocks() -> io::Result<()> {
+        let (_dir, path) = temp_path()?;
+        let entries = many_entries();
+        SsTable::write(&path, &entries)?;
+
+        let table = SsTable::open(&path)?;
+
+        for entry in &entries {
+            assert_eq!(table.get(entry.key()), Some(entry));
+        }
+
         Ok(())
     }
 
@@ -226,17 +492,52 @@ mod tests {
     }
 
     #[test]
-    fn open_rejects_a_corrupted_table() -> io::Result<()> {
+    fn open_rejects_a_corrupted_block() -> io::Result<()> {
         let (_dir, path) = temp_path()?;
         SsTable::write(&path, &[Entry::put(0, b"a", b"1")])?;
 
+        // The first byte of the file is part of the first data block's first entry
+        flip_byte_at(&path, 0)?;
+
+        assert_matches!(SsTable::open(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData);
+
+        Ok(())
+    }
+
+    #[test]
+    fn open_rejects_a_corrupted_index() -> io::Result<()> {
+        let (_dir, path) = temp_path()?;
+        SsTable::write(&path, &many_entries())?;
+
+        let bytes = fs::read(&path)?;
+        let index_offset =
+            usize::try_from(Footer::parse(&bytes)?.index_offset).map_err(invalid_data)?;
+
+        // Skip past the first handle's key length, so the flip lands in its key and must be caught
+        // by the checksum rather than by a length running past the end of the index
+        flip_byte_at(
+            &path,
+            index_offset
+                .checked_add(size_of::<u32>())
+                .ok_or_else(|| io::Error::other("Index offset overflowed"))?,
+        )?;
+
+        assert_matches!(SsTable::open(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData);
+
+        Ok(())
+    }
+
+    #[test]
+    fn open_rejects_a_truncated_footer() -> io::Result<()> {
+        let (_dir, path) = temp_path()?;
+        SsTable::write(&path, &[Entry::put(0, b"a", b"1")])?;
+
+        let bytes = fs::read(&path)?;
         fs::write(
             &path,
-            fs::read(&path)?.mutate(|bytes| {
-                if let Some(byte) = bytes.first_mut() {
-                    *byte ^= 0xFF;
-                }
-            }),
+            bytes
+                .get(..bytes.len().saturating_sub(1))
+                .unwrap_or_default(),
         )?;
 
         assert_matches!(SsTable::open(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData);

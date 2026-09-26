@@ -116,7 +116,7 @@ pub(crate) fn read_entry(reader: &mut impl Read, checksum: &mut u32) -> io::Resu
 }
 
 /// Reads a length-prefixed frame, folding its bytes into `checksum`.
-fn read_frame(reader: &mut impl Read, checksum: &mut u32) -> io::Result<Vec<u8>> {
+pub(crate) fn read_frame(reader: &mut impl Read, checksum: &mut u32) -> io::Result<Vec<u8>> {
     let len = read_u32_le(reader)?;
     *checksum = crc32c::crc32c_append(*checksum, &len.to_le_bytes());
 
@@ -131,7 +131,7 @@ fn read_frame(reader: &mut impl Read, checksum: &mut u32) -> io::Result<Vec<u8>>
 }
 
 /// Creates an iterator over the length of `bytes` followed by `bytes` itself.
-fn len_prefixed(bytes: &[u8]) -> io::Result<impl Iterator<Item = u8>> {
+pub(crate) fn len_prefixed(bytes: &[u8]) -> io::Result<impl Iterator<Item = u8>> {
     u32::try_from(bytes.len())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
         .map(|len| len.to_le_bytes().into_iter().chain(bytes.iter().copied()))

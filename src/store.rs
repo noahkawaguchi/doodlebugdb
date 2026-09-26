@@ -162,7 +162,7 @@ impl Store {
         let next_seq = map
             .values()
             .map(|entry| entry.seq)
-            .chain(sstables.iter().filter_map(SsTable::max_seq))
+            .chain(sstables.iter().map(SsTable::max_seq))
             .max()
             .map(|max| {
                 max.checked_add(1)
