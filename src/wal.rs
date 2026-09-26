@@ -23,10 +23,11 @@ const RECORD: u8 = 1;
 /// is discarded, not partially applied. If a complete record's checksum doesn't match its contents,
 /// replay fails with an error.
 ///
-/// - Record framing: `[tag: u8][num_ops: u32 LE][entry]*num_ops[checksum: u32 LE]`
-/// - Entry framing: `[seq: u64 LE][tag: u8][key_len: u32 LE][key][value_len: u32 LE][value]`
-/// - `DELETE` entries omit the value fields
+/// - Record framing: `[tag: u8][num_ops: u32][entry]*num_ops[checksum: u32]`
+///   - Entry framing: `[seq: u64][tag: u8][key_len: u32][key][value_len: u32][value]`
+///     - Delete entries omit the value fields
 /// - `checksum` is the CRC-32C of every byte of the record from `tag` through the last op
+/// - All scalars are little endian
 pub(crate) struct Wal {
     file: File,
 }

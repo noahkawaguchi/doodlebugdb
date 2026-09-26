@@ -45,16 +45,17 @@ const FOOTER_LEN_U64: u64 = FOOTER_LEN as u64;
 /// from disk and verified whenever a lookup or scan reaches it.
 ///
 /// - File framing: `[data block]*[index block][footer]`
-/// - Data block framing: `[entry]*[checksum: u32 LE]`
-/// - Entry framing: `[seq: u64 LE][tag: u8][key_len: u32 LE][key][value_len: u32 LE][value]`
-/// - `DELETE` entries (tombstones) omit the value fields
-/// - Index block framing: `[block handle]*[checksum: u32 LE]`, with one handle per data block, in
-///   order
-/// - Block handle framing: `[last_key_len: u32 LE][last_key][offset: u64 LE][len: u32 LE]`, where
-///   `offset` and `len` span the whole data block, including its checksum
-/// - Footer framing: `[index_offset: u64 LE][index_len: u32 LE][max_seq: u64 LE][version: u32
-///   LE][checksum: u32 LE][magic: u64 LE]`
+///   - Data block framing: `[entry]*[checksum: u32]`
+///     - Entry framing: `[seq: u64][tag: u8][key_len: u32][key][value_len: u32][value]`
+///       - Delete entries omit the value fields
+///   - Index block framing: `[block handle]*[checksum: u32]`, with one handle per data block, in
+///     order
+///     - Block handle framing: `[last_key_len: u32][last_key][offset: u64][len: u32]`, where
+///       `offset` and `len` span the whole data block, including its checksum
+///   - Footer framing: `[index_offset: u64][index_len: u32][max_seq: u64][version: u32][checksum:
+///     u32][magic: u64]`
 /// - Each `checksum` is the CRC-32C of every preceding byte in its block or footer
+/// - All scalars are little endian
 #[cfg_attr(test, derive(Debug))]
 pub(crate) struct SsTable {
     /// Where the table lives on disk, kept so compaction can remove the file.
