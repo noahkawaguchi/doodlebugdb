@@ -7,23 +7,29 @@ mod wal;
 
 use std::io;
 
-fn read_u16_le(reader: &mut impl io::Read) -> io::Result<u16> {
-    [0u8; size_of::<u16>()]
-        .try_mutate(|buf| reader.read_exact(buf))
-        .map(u16::from_le_bytes)
+/// Numeric types that can be decoded from little-endian bytes.
+trait LeNum: Sized {
+    /// Reads a little-endian `Self` from `reader`.
+    fn read_from(reader: &mut impl io::Read) -> io::Result<Self>;
 }
 
-fn read_u32_le(reader: &mut impl io::Read) -> io::Result<u32> {
-    [0u8; size_of::<u32>()]
-        .try_mutate(|buf| reader.read_exact(buf))
-        .map(u32::from_le_bytes)
+/// Generates `impl LeNum for T` for all types `T` passed as comma-separated arguments. Limited to
+/// types that have `<T>::from_le_bytes` methods.
+macro_rules! impl_le_num {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl LeNum for $t {
+                fn read_from(reader: &mut impl io::Read) -> io::Result<Self> {
+                    [0u8; size_of::<$t>()]
+                        .try_mutate(|buf| reader.read_exact(buf))
+                        .map(<$t>::from_le_bytes)
+                }
+            }
+        )+
+    };
 }
 
-fn read_u64_le(reader: &mut impl io::Read) -> io::Result<u64> {
-    [0u8; size_of::<u64>()]
-        .try_mutate(|buf| reader.read_exact(buf))
-        .map(u64::from_le_bytes)
-}
+impl_le_num!(u16, u32, u64);
 
 /// Verifies that `expected == actual`.
 ///

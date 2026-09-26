@@ -1,8 +1,7 @@
 use {
     crate::{
-        Mutate as _, WithChecksum as _, compare_checksums,
+        LeNum as _, Mutate as _, WithChecksum as _, compare_checksums,
         framing::{self, Entry},
-        read_u16_le, read_u32_le, read_u64_le,
     },
     itertools::Itertools as _,
     std::{
@@ -242,10 +241,10 @@ impl BlockHandle {
     fn read(reader: &mut impl Read, checksum: &mut u32) -> io::Result<Self> {
         let last_key = framing::read_frame(reader, checksum)?;
 
-        let offset = read_u64_le(reader)?;
+        let offset = u64::read_from(reader)?;
         *checksum = crc32c::crc32c_append(*checksum, &offset.to_le_bytes());
 
-        let len = read_u32_le(reader)?;
+        let len = u32::read_from(reader)?;
         *checksum = crc32c::crc32c_append(*checksum, &len.to_le_bytes());
 
         Ok(Self { last_key, offset, len })
@@ -301,10 +300,10 @@ impl Footer {
             .and_then(|start| bytes.get(start..))
             .ok_or_else(too_short)?;
 
-        let version = read_u16_le(&mut trailer)?;
-        let checksum = read_u32_le(&mut trailer)?;
+        let version = u16::read_from(&mut trailer)?;
+        let checksum = u32::read_from(&mut trailer)?;
 
-        if read_u64_le(&mut trailer)? != MAGIC {
+        if u64::read_from(&mut trailer)? != MAGIC {
             return Err(invalid_data("SSTable footer is missing or torn (wrong magic number)"));
         }
 
@@ -325,9 +324,9 @@ impl Footer {
 
         compare_checksums(checksum, crc32c::crc32c(checksummed), "SSTable footer")?;
 
-        let index_offset = read_u64_le(&mut checksummed)?;
-        let index_len = read_u32_le(&mut checksummed)?;
-        let max_seq = read_u64_le(&mut checksummed)?;
+        let index_offset = u64::read_from(&mut checksummed)?;
+        let index_len = u32::read_from(&mut checksummed)?;
+        let max_seq = u64::read_from(&mut checksummed)?;
 
         Ok(Self { index_offset, index_len, max_seq })
     }
@@ -371,7 +370,7 @@ fn read_checksummed<T>(
     })
     .try_collect()
     .and_then(|items| {
-        compare_checksums(read_u32_le(&mut cursor)?, checksum, location).map(|()| items)
+        compare_checksums(u32::read_from(&mut cursor)?, checksum, location).map(|()| items)
     })
     .map_err(|e| {
         if e.kind() == io::ErrorKind::UnexpectedEof {

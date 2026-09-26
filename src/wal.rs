@@ -1,8 +1,7 @@
 use {
     crate::{
-        WithChecksum as _, compare_checksums,
+        LeNum as _, WithChecksum as _, compare_checksums,
         framing::{self, Entry},
-        read_u32_le,
     },
     itertools::Itertools as _,
     std::{
@@ -118,7 +117,7 @@ impl Wal {
     /// and the trailing checksum. Verifies the checksum against everything read (including `tag`)
     /// before the entries are returned.
     fn read_record_body(&mut self, tag: u8) -> io::Result<Vec<Entry>> {
-        let num_ops = read_u32_le(&mut self.file)?;
+        let num_ops = u32::read_from(&mut self.file)?;
         let mut checksum = crc32c::crc32c_append(crc32c::crc32c(&[tag]), &num_ops.to_le_bytes());
 
         let entries = iter::repeat_with(|| framing::read_entry(&mut self.file, &mut checksum))
@@ -129,7 +128,7 @@ impl Wal {
             )
             .try_collect()?;
 
-        compare_checksums(read_u32_le(&mut self.file)?, checksum, "WAL")?;
+        compare_checksums(u32::read_from(&mut self.file)?, checksum, "WAL")?;
 
         Ok(entries)
     }
