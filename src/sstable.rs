@@ -57,10 +57,13 @@ const FOOTER_LEN_U64: u64 = FOOTER_LEN as u64;
 /// - Each `checksum` is the CRC-32C of every preceding byte in its block or footer
 #[cfg_attr(test, derive(Debug))]
 pub(crate) struct SsTable {
+    /// Where the table lives on disk, kept so compaction can remove the file.
     path: PathBuf,
+    /// Held open for the table's lifetime so data blocks can be read on demand.
     file: File,
     /// One handle per data block, in key order.
     index: Vec<BlockHandle>,
+    /// The highest sequence number of any entry in the table, read from the footer.
     max_seq: u64,
 }
 
@@ -205,8 +208,12 @@ impl SsTable {
 /// Locates a single data block within the file, along with the last key it holds.
 #[cfg_attr(test, derive(Debug))]
 struct BlockHandle {
+    /// The greatest key in the block, so a lookup can tell which block could hold a key without
+    /// reading any of them.
     last_key: Vec<u8>,
+    /// Where the block starts, in bytes from the start of the file.
     offset: u64,
+    /// The length of the block in bytes, including its trailing checksum.
     len: u32,
 }
 
@@ -251,8 +258,12 @@ impl BlockHandle {
 /// The fixed-length trailer of the file, locating the index block and recording table-wide
 /// metadata.
 struct Footer {
+    /// Where the index block starts, in bytes from the start of the file.
     index_offset: u64,
+    /// The length of the index block in bytes, including its trailing checksum.
     index_len: u32,
+    /// The highest sequence number of any entry in the table, stored here so it can be recovered
+    /// at `open` without reading any data blocks.
     max_seq: u64,
 }
 

@@ -26,11 +26,17 @@ pub struct Store {
 }
 
 struct Inner {
+    /// Writes not yet flushed to an SSTable, holding only the latest entry (value or tombstone)
+    /// per key.
     map: BTreeMap<Vec<u8>, Entry>,
+    /// The durable record of every write in `map`, truncated once `map` is flushed.
     wal: Wal,
     /// Flushed SSTables, oldest first.
     sstables: Vec<SsTable>,
+    /// The path the store was opened at (also the WAL's path), which every SSTable's file name is
+    /// derived from.
     base_path: PathBuf,
+    /// The ID to give the next flushed SSTable's file, one past the highest ID already used.
     next_sstable_id: usize,
     /// The sequence number to assign to the next written op. Every op already in the store has a
     /// lower one.

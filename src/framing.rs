@@ -51,7 +51,9 @@ impl Op {
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct Entry {
+    /// Orders this op against every other op ever written to the store, with higher being newer.
     pub(crate) seq: u64,
+    /// The mutation itself.
     pub(crate) op: Op,
 }
 
