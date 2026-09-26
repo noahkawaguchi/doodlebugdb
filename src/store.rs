@@ -39,18 +39,21 @@ struct Inner {
 
 impl Inner {
     /// Resolves `key` against the in-memory map first, then each flushed table newest to oldest,
-    /// stopping at the first entry found (value or tombstone).
-    fn look_up(&self, key: &[u8]) -> Option<Vec<u8>> {
+    /// stopping at the first entry found (value or tombstone) or the first table that fails to be
+    /// read.
+    fn look_up(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         self.map
             .get(key)
+            .cloned()
+            .map(Ok)
             .or_else(|| {
                 self.sstables
                     .iter()
                     .rev()
-                    .find_map(|sstable| sstable.get(key))
+                    .find_map(|sstable| sstable.get(key).transpose())
             })
-            .and_then(|entry| entry.op.value())
-            .map(<[_]>::to_vec)
+            .transpose()
+            .map(|maybe_entry| maybe_entry.and_then(|entry| entry.op.into_value()))
     }
 
     /// Assigns each of `ops` the next sequence number in order, appends them to the WAL as a single
@@ -198,12 +201,13 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns `Err` if the internal lock is poisoned by a prior panic.
+    /// Returns `Err` if an SSTable can't be read or is corrupted, or if the internal lock is
+    /// poisoned by a prior panic.
     pub fn get(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         self.inner
             .read()
             .map_err(poisoned)
-            .map(|inner| inner.look_up(key))
+            .and_then(|inner| inner.look_up(key))
     }
 
     /// Deletes `key`, returning its previous value if it had one. Appended to the write-ahead log
@@ -211,11 +215,12 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns `Err` if the write-ahead log append or its `fsync` fails, or if the internal lock
-    /// is poisoned by a prior panic.
+    /// Returns `Err` if an SSTable can't be read or is corrupted while looking up the previous
+    /// value, if the write-ahead log append or its `fsync` fails, or if the internal lock is
+    /// poisoned by a prior panic.
     pub fn delete(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let mut inner = self.inner.write().map_err(poisoned)?;
-        let previous = inner.look_up(key);
+        let previous = inner.look_up(key)?;
 
         inner.apply(vec![Op::Delete(key.to_vec())])?;
         drop(inner);
@@ -244,25 +249,30 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns `Err` if the internal lock is poisoned by a prior panic.
+    /// Returns `Err` if an SSTable can't be read or is corrupted, or if the internal lock is
+    /// poisoned by a prior panic.
     pub fn scan(&self, start: &[u8], end: &[u8]) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let inner = self.inner.read().map_err(poisoned)?;
 
         // Iterate through tables oldest to newest, followed by the in-memory map last, so each
         // newer source's entries (including tombstones) overwrite any older source's entries for
         // the same keys
-        Ok(inner
+        let merged: BTreeMap<_, _> = inner
             .sstables
             .iter()
             .flat_map(|sstable| sstable.scan(start, end))
-            .map(|entry| (entry.key().to_vec(), entry.op.clone()))
+            .map_ok(|entry| (entry.key().to_vec(), entry.op))
             .chain(
                 inner
                     .map
                     .range((Bound::Included(start.to_vec()), Bound::Excluded(end.to_vec())))
-                    .map(|(key, entry)| (key.clone(), entry.op.clone())),
+                    .map(|(key, entry)| Ok((key.clone(), entry.op.clone()))),
             )
-            .collect::<BTreeMap<_, _>>()
+            .try_collect()?;
+
+        drop(inner);
+
+        Ok(merged
             .into_iter()
             .filter_map(|(key, op)| op.into_value().map(|v| (key, v)))
             .collect())
@@ -306,9 +316,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns `Err` if the merged table can't be written, if an old table's file can't be removed,
-    /// if the store has flushed more tables than a `usize` can count, or if the internal lock is
-    /// poisoned by a prior panic.
+    /// Returns `Err` if an old table can't be read or is corrupted, if the merged table can't be
+    /// written, if an old table's file can't be removed, if the store has flushed more tables than
+    /// a `usize` can count, or if the internal lock is poisoned by a prior panic.
     pub fn compact(&self) -> io::Result<()> {
         let mut inner = self.inner.write().map_err(poisoned)?;
 
@@ -320,10 +330,10 @@ impl Store {
             .sstables
             .iter()
             // Merge all old SSTables
-            .flat_map(IntoIterator::into_iter)
-            .map(|entry| (entry.key().to_vec(), entry.clone()))
+            .flat_map(SsTable::entries)
+            .map_ok(|entry| (entry.key().to_vec(), entry))
             // Older ops with the same key are shadowed by newer ops
-            .collect::<BTreeMap<_, _>>()
+            .try_collect::<_, BTreeMap<_, _>, _>()?
             .into_values()
             // No need to keep tombstone-only entries
             .filter(|entry| matches!(entry.op, Op::Put(..)))

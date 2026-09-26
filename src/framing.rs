@@ -24,14 +24,6 @@ impl Op {
         }
     }
 
-    /// Returns the value of `self`, or `None` if it's a tombstone.
-    pub(crate) fn value(&self) -> Option<&[u8]> {
-        match self {
-            Self::Put(_, value) => Some(value),
-            Self::Delete(_) => None,
-        }
-    }
-
     /// Consumes and returns the value of `self`, or `None` if it's a tombstone.
     pub(crate) fn into_value(self) -> Option<Vec<u8>> {
         match self {
