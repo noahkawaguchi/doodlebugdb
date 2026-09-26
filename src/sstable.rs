@@ -2,7 +2,7 @@ use {
     crate::{
         Mutate as _, WithChecksum as _, compare_checksums,
         framing::{self, Entry},
-        read_u32_le, read_u64_le,
+        read_u16_le, read_u32_le, read_u64_le,
     },
     itertools::Itertools as _,
     std::{
@@ -27,18 +27,27 @@ const MAGIC: u64 = 0xD00D_1EB0_6DB5_57AB;
 
 /// Bumped whenever the file format changes, so a table in an older format is rejected clearly
 /// rather than misparsed.
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u16 = 1;
 
-/// The length of the footer's checksummed fields: `index_offset`, `index_len`, `max_seq`, and
-/// `version`.
-const FOOTER_FIELDS_LEN: usize =
-    size_of::<u64>() + size_of::<u32>() + size_of::<u64>() + size_of::<u32>();
+/// The length of the footer's trailer: `version`, `checksum`, and `magic`. The trailer is laid out
+/// the same in every format version, so it can always be found at the end of the file and read
+/// before relying on anything else about the footer's layout.
+const FOOTER_TRAILER_LEN: usize = size_of::<u16>() + CHECKSUM_LEN + size_of::<u64>();
 
-/// The length of the whole footer: its fields, their checksum, and the magic number.
-const FOOTER_LEN: usize = FOOTER_FIELDS_LEN + CHECKSUM_LEN + size_of::<u64>();
+const _: () = assert!(FOOTER_TRAILER_LEN == 14, "Trailer length must not change between versions");
 
-/// The length of the whole footer: its fields, their checksum, and the magic number.
-const FOOTER_LEN_U64: u64 = FOOTER_LEN as u64;
+/// The length of the footer's fields specific to this format version: `index_offset`,
+/// `index_len`, and `max_seq`.
+const FOOTER_FIELDS_LEN: usize = size_of::<u64>() + size_of::<u32>() + size_of::<u64>();
+
+/// The length of the part of the footer covered by its checksum: its fields and `version`.
+const FOOTER_CHECKSUMMED_LEN: usize = FOOTER_FIELDS_LEN + size_of::<u16>();
+
+/// The length of the whole footer: its fields and its trailer.
+const FOOTER_LEN: usize = FOOTER_FIELDS_LEN + FOOTER_TRAILER_LEN;
+
+/// The same as `FOOTER_LEN`, but cast to a `u64` at compile time.
+const FOOTER_LEN_U64: u64 = FOOTER_LEN as _;
 
 /// An immutable, sorted, on-disk table of key-value entries, split into checksummed blocks. Only
 /// the footer and index are read and verified at `open` and held in memory. Each data block is read
@@ -52,7 +61,7 @@ const FOOTER_LEN_U64: u64 = FOOTER_LEN as u64;
 ///     order
 ///     - Block handle framing: `[last_key_len: u32][last_key][offset: u64][len: u32]`, where
 ///       `offset` and `len` span the whole data block, including its checksum
-///   - Footer framing: `[index_offset: u64][index_len: u32][max_seq: u64][version: u32][checksum:
+///   - Footer framing: `[index_offset: u64][index_len: u32][max_seq: u64][version: u16][checksum:
 ///     u32][magic: u64]`
 /// - Each `checksum` is the CRC-32C of every preceding byte in its block or footer
 /// - All scalars are little endian
@@ -281,32 +290,44 @@ impl Footer {
             .mutate(|bytes| bytes.extend(MAGIC.to_le_bytes()))
     }
 
-    /// Parses the footer at the end of `bytes`, checking its magic number first, then its checksum,
-    /// then its format version.
+    /// Parses the footer at the end of `bytes`. Reads the trailer first, checking the magic number
+    /// and the format version, then verifies the checksum and parses the fields.
     fn parse(bytes: &[u8]) -> io::Result<Self> {
-        let (mut fields, mut trailer) = bytes
-            .len()
-            .checked_sub(FOOTER_LEN)
-            .and_then(|start| bytes.get(start..))
-            .and_then(|footer| footer.split_at_checked(FOOTER_FIELDS_LEN))
-            .ok_or_else(|| invalid_data("SSTable is too short to contain a footer"))?;
+        fn too_short() -> io::Error { invalid_data("SSTable is too short to contain a footer") }
 
+        let mut trailer = bytes
+            .len()
+            .checked_sub(FOOTER_TRAILER_LEN)
+            .and_then(|start| bytes.get(start..))
+            .ok_or_else(too_short)?;
+
+        let version = read_u16_le(&mut trailer)?;
         let checksum = read_u32_le(&mut trailer)?;
 
         if read_u64_le(&mut trailer)? != MAGIC {
             return Err(invalid_data("SSTable footer is missing or torn (wrong magic number)"));
         }
 
-        compare_checksums(checksum, crc32c::crc32c(fields), "SSTable footer")?;
-
-        let index_offset = read_u64_le(&mut fields)?;
-        let index_len = read_u32_le(&mut fields)?;
-        let max_seq = read_u64_le(&mut fields)?;
-        let version = read_u32_le(&mut fields)?;
-
+        // The rest of the footer's layout can differ between format versions, so it can't be
+        // relied on until the version is known to be this one
         if version != FORMAT_VERSION {
-            return Err(invalid_data(format!("Unsupported SSTable format version: {version}")));
+            return Err(invalid_data(format!(
+                "Unsupported SSTable format version: expected {FORMAT_VERSION}, got {version}"
+            )));
         }
+
+        let mut checksummed = bytes
+            .len()
+            .checked_sub(FOOTER_LEN)
+            .and_then(|start| bytes.get(start..))
+            .and_then(|footer| footer.get(..FOOTER_CHECKSUMMED_LEN))
+            .ok_or_else(too_short)?;
+
+        compare_checksums(checksum, crc32c::crc32c(checksummed), "SSTable footer")?;
+
+        let index_offset = read_u64_le(&mut checksummed)?;
+        let index_len = read_u32_le(&mut checksummed)?;
+        let max_seq = read_u64_le(&mut checksummed)?;
 
         Ok(Self { index_offset, index_len, max_seq })
     }
@@ -634,6 +655,39 @@ mod tests {
         )?;
 
         assert_matches!(SsTable::open(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData);
+
+        Ok(())
+    }
+
+    #[test]
+    fn open_rejects_future_version_by_version_even_if_footer_layout_changed() -> io::Result<()> {
+        let (_dir, path) = temp_path()?;
+        SsTable::write(&path, &[Entry::put(0, b"a", b"1")])?;
+
+        let bytes = fs::read(&path)?;
+
+        let (before_trailer, trailer) = bytes
+            .len()
+            .checked_sub(FOOTER_TRAILER_LEN)
+            .and_then(|start| bytes.split_at_checked(start))
+            .ok_or_else(|| io::Error::other("Table shorter than a footer trailer"))?;
+
+        // Simulate a future version that added a field to the footer. The checksum stays in the
+        // trailer, but it would cover a longer range than this version knows about (and in this
+        // case is also stale), so checking it first would report a mismatch. With the version
+        // checked first, this is reported as an unsupported version instead.
+        fs::write(
+            &path,
+            before_trailer
+                .iter()
+                .copied()
+                .chain([0xAB; 8]) // Unknown extra field
+                .chain(u16::MAX.to_le_bytes()) // v65535
+                .chain(trailer.iter().skip(size_of::<u16>()).copied()) // Checksum and magic number
+                .collect::<Vec<_>>(),
+        )?;
+
+        assert_matches!(SsTable::open(&path), Err(e) if e.to_string().contains("version"));
 
         Ok(())
     }

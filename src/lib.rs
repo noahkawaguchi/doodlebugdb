@@ -7,6 +7,12 @@ mod wal;
 
 use std::io;
 
+fn read_u16_le(reader: &mut impl io::Read) -> io::Result<u16> {
+    [0u8; size_of::<u16>()]
+        .try_mutate(|buf| reader.read_exact(buf))
+        .map(u16::from_le_bytes)
+}
+
 fn read_u32_le(reader: &mut impl io::Read) -> io::Result<u32> {
     [0u8; size_of::<u32>()]
         .try_mutate(|buf| reader.read_exact(buf))
