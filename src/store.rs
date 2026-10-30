@@ -4,6 +4,7 @@ use {
         framing::{Entry, Op},
         parent_dir,
         sstable::SsTable,
+        sync_parent_dir,
         wal::Wal,
     },
     itertools::Itertools as _,
@@ -324,8 +325,9 @@ impl Store {
     /// # Errors
     ///
     /// Returns `Err` if an old table can't be read or is corrupted, if the merged table can't be
-    /// written, if an old table's file can't be removed, if the store has flushed more tables than
-    /// a `usize` can count, or if the internal lock is poisoned by a prior panic.
+    /// written, if an old table's file can't be removed, if the store's directory can't be synced,
+    /// if the store has flushed more tables than a `usize` can count, or if the internal lock is
+    /// poisoned by a prior panic.
     pub fn compact(&self) -> io::Result<()> {
         let mut inner = self.inner.write().map_err(poisoned)?;
 
@@ -354,8 +356,13 @@ impl Store {
             })
             .transpose()?;
 
+        // Remove old tables oldest first, making each removal durable before the next, so a crash
+        // partway through only ever leaves the newest old tables, whose tombstones still shadow
+        // correctly. This costs one directory `fsync` per table, which a manifest recording the
+        // change to the table set as a single atomic record would make unnecessary.
         for old in &inner.sstables {
             fs::remove_file(old.path())?;
+            sync_parent_dir(old.path())?;
         }
 
         inner.sstables = compacted.into_iter().collect();
