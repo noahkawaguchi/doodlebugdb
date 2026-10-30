@@ -2,6 +2,7 @@ use {
     crate::{
         Mutate as _,
         framing::{Entry, Op},
+        parent_dir,
         sstable::SsTable,
         wal::Wal,
     },
@@ -393,29 +394,26 @@ fn find_sstable_paths(base_path: &Path) -> io::Result<Vec<(usize, PathBuf)>> {
             })?
     );
 
-    fs::read_dir(match base_path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    })?
-    .map(|entry_res| entry_res.map(|entry| entry.path()))
-    .filter_map(|path_res| {
-        path_res
-            .map(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(|name| name.strip_prefix(&prefix))
-                    .and_then(|id| id.parse().ok())
-                    .map(|id| (id, path))
-            })
-            .transpose()
-    })
-    .try_collect()
-    .map(|found: Vec<_>| {
-        found
-            .into_iter()
-            .sorted_unstable_by_key(|(id, _)| *id)
-            .collect()
-    })
+    fs::read_dir(parent_dir(base_path))?
+        .map(|entry_res| entry_res.map(|entry| entry.path()))
+        .filter_map(|path_res| {
+            path_res
+                .map(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .and_then(|name| name.strip_prefix(&prefix))
+                        .and_then(|id| id.parse().ok())
+                        .map(|id| (id, path))
+                })
+                .transpose()
+        })
+        .try_collect()
+        .map(|found: Vec<_>| {
+            found
+                .into_iter()
+                .sorted_unstable_by_key(|(id, _)| *id)
+                .collect()
+        })
 }
 
 #[cfg(test)]

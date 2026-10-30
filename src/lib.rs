@@ -5,7 +5,20 @@ mod sstable;
 mod store;
 mod wal;
 
-use std::io;
+use std::{fs::File, io, path::Path};
+
+/// Returns the directory containing `path`, treating a bare filename as being in the current
+/// directory.
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+/// `fsync`s the directory containing `path`, so that creating, renaming, or removing the file at
+/// `path` is durable once this returns.
+fn sync_parent_dir(path: &Path) -> io::Result<()> { File::open(parent_dir(path))?.sync_all() }
 
 /// Numeric types that can be decoded from little-endian bytes.
 trait LeNum: Sized {
