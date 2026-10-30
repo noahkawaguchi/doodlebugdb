@@ -2,11 +2,12 @@ use {
     crate::{
         LeNum as _, Mutate as _, WithChecksum as _, compare_checksums,
         framing::{self, Entry},
+        sync_parent_dir,
     },
     itertools::Itertools as _,
     std::{
         error::Error,
-        fs::File,
+        fs::{self, File},
         io::{self, Cursor, Read, Write as _},
         iter, mem,
         os::unix::fs::FileExt as _,
@@ -77,13 +78,13 @@ pub(crate) struct SsTable {
 }
 
 impl SsTable {
-    /// Writes `entries` (must be nonempty and already sorted by key) to a new file at `path`,
-    /// `fsync`ing before returning.
+    /// Writes `entries` (must be nonempty and already sorted by key) to a new file at `path`. The
+    /// file appears at `path` either complete or not at all, and is durable once this returns.
     ///
     /// # Errors
     ///
     /// Returns `Err` if `entries` is empty, if the table is too large for its offsets and lengths
-    /// to fit their fields, or if the file can't be created or the write/`fsync` fails.
+    /// to fit their fields, or if the file can't be created, written, renamed, or fsync'd.
     pub(crate) fn write(path: impl AsRef<Path>, entries: &[Entry]) -> io::Result<()> {
         let max_seq = entries
             .iter()
@@ -124,10 +125,20 @@ impl SsTable {
         file_bytes.extend(index_bytes);
         file_bytes.extend(footer.to_bytes());
 
-        File::create(path)?
+        // Create and fsync a temp file at `path` + `".tmp"` before renaming it to `path`, so any
+        // partial write is confined to the temp file, and a crash at any point leaves either no
+        // file at `path` or a complete one, never a torn one
+
+        let tmp_path = path.as_ref().with_added_extension("tmp");
+
+        // Overwrite the existing `.tmp` file if the operation previously crashed here
+        File::create(&tmp_path)?
             .try_mutate(|f| f.write_all(&file_bytes))?
-            .try_mutate(|f| f.sync_data())
-            .map(|_| ())
+            .try_mutate(|f| f.sync_data())?;
+
+        // The rename is atomic, but only durable once the parent directory is fsync'd
+        fs::rename(&tmp_path, path.as_ref())?;
+        sync_parent_dir(path.as_ref())
     }
 
     /// Opens the table at `path`, reading and verifying its footer and index. Data blocks are left
@@ -411,10 +422,7 @@ fn invalid_input(error: impl Into<Box<dyn Error + Send + Sync>>) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use {
-        super::*,
-        std::{assert_matches, fs},
-    };
+    use {super::*, std::assert_matches};
 
     fn temp_path() -> io::Result<(tempfile::TempDir, PathBuf)> {
         let dir = tempfile::tempdir()?;
@@ -478,6 +486,24 @@ mod tests {
         )?;
 
         assert_eq!(SsTable::open(&path)?.max_seq(), 9);
+
+        Ok(())
+    }
+
+    #[test]
+    fn write_leaves_only_the_final_file_behind() -> io::Result<()> {
+        // A successful write should rename the temp file to the final one instead of leaving both
+        // behind
+
+        let (dir, path) = temp_path()?;
+        SsTable::write(&path, &[Entry::put(0, b"a", b"1")])?;
+
+        assert_eq!(
+            fs::read_dir(dir.path())?
+                .map(|entry_res| entry_res.map(|entry| entry.path()))
+                .try_collect::<_, Vec<_>, _>()?,
+            [path]
+        );
 
         Ok(())
     }

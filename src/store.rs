@@ -687,6 +687,30 @@ mod tests {
     }
 
     #[test]
+    fn torn_temp_table_left_by_crash_is_ignored_then_replaced() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wal.log");
+
+        // Simulates a crash partway through writing the first table, before it was renamed into
+        // place
+        let torn = dir.path().join("wal.log.sst.0.tmp");
+        fs::write(&torn, b"torn")?;
+
+        let store = Store::open(&path)?;
+        assert!(store.inner.read().map_err(poisoned)?.sstables.is_empty());
+
+        // The next flush reuses ID 0, so it writes over the torn temp file and renames it away
+        store.put(b"a".to_vec(), b"1".to_vec())?;
+        store.flush()?;
+        drop(store);
+
+        assert_eq!(Store::open(&path)?.get(b"a")?, Some(b"1".to_vec()));
+        assert_matches!(fs::metadata(&torn), Err(e) if e.kind() == io::ErrorKind::NotFound);
+
+        Ok(())
+    }
+
+    #[test]
     fn flush_truncates_the_wal() -> io::Result<()> {
         let (_dir, path, store) = open_temp()?;
 
