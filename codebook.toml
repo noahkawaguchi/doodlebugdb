@@ -8,6 +8,7 @@ words = [
     "footer's",
     "fsync'd",
     "lookups",
+    "memtable",
     "misparsed",
     "nixpkgs",
     "pkgs",
