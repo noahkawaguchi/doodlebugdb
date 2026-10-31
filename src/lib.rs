@@ -1,3 +1,6 @@
+#[cfg(not(unix))]
+compile_error!("This crate only supports Unix, as its durability relies on directory fsync");
+
 pub use store::{Store, WriteBatch};
 
 mod framing;
