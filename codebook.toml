@@ -1,9 +1,11 @@
 words = [
     "EOF",
+    "README's",
     "WAL's",
     "checksummed",
     "clippy",
     "direnv",
+    "doctests",
     "doodlebugdb",
     "footer's",
     "fsync'd",

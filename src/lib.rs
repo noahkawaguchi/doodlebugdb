@@ -10,6 +10,11 @@ mod wal;
 
 use std::{fs::File, io, path::Path};
 
+/// Runs the README's code blocks as doctests so its examples can't drift from the API.
+#[doc = include_str!("../README.md")]
+#[cfg(doctest)]
+struct ReadmeDoctests;
+
 /// Returns the directory containing `path`, treating a bare filename as being in the current
 /// directory.
 fn parent_dir(path: &Path) -> &Path {

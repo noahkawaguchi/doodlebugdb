@@ -3,9 +3,10 @@ everything-flags := '--workspace --all-targets'
 # Run tests, lints, format checking, and spell checking
 all-checks: (test '--quiet') lint fmt-check spell-check
 
-# Run tests
+# Run tests (including doctests)
 test *ARGS:
     cargo test {{ everything-flags }} {{ ARGS }}
+    cargo test --workspace --doc {{ ARGS }}
 
 # Lint with Clippy, denying warnings
 lint:
