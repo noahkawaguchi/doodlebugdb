@@ -430,6 +430,12 @@ mod tests {
         std::{assert_matches, sync::Arc, thread},
     };
 
+    /// Guarantees at compile time that `Store` is `Send` and `Sync`.
+    const _: () = {
+        const fn is_send_and_sync<T: Send + Sync>() {}
+        is_send_and_sync::<Store>();
+    };
+
     /// Creates a temporary directory and opens a `Store` at path `wal.log` relative to that
     /// directory, returning the directory, the path used for the `Store`, and the `Store` itself.
     /// The directory is deleted when dropped, so it should be bound and held as long as it is
