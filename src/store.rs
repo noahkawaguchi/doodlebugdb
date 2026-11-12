@@ -77,7 +77,7 @@ impl Inner {
         let entries = (start_seq..end_seq)
             .zip(ops)
             .map(|(seq, op)| Entry { seq, op })
-            .collect::<Vec<_>>();
+            .collect_vec();
 
         // Advance before appending, so if the append fails partway through, these sequence numbers
         // are never reused by a later write
@@ -307,7 +307,7 @@ impl Store {
         // WAL is left holding records that are now redundant with the new table rather than any
         // data loss
         let path = inner.next_sstable_path()?;
-        SsTable::write(&path, &inner.map.values().cloned().collect::<Vec<_>>())?;
+        SsTable::write(&path, &inner.map.values().cloned().collect_vec())?;
         inner.sstables.push(SsTable::open(&path)?);
         inner.wal.truncate()?;
         inner.map.clear();
@@ -346,7 +346,7 @@ impl Store {
             .into_values()
             // No need to keep tombstone-only entries
             .filter(|entry| matches!(entry.op, Op::Put(..)))
-            .collect::<Vec<_>>();
+            .collect_vec();
 
         let compacted = (!merged.is_empty())
             .then(|| {
@@ -514,15 +514,15 @@ mod tests {
         store.put(b"b".to_vec(), b"2".to_vec())?;
         store.put(b"d".to_vec(), b"4".to_vec())?;
 
-        let results = store.scan(b"a", b"d")?;
         assert_eq!(
-            results,
+            store.scan(b"a", b"d")?,
             [
                 (b"a".to_vec(), b"1".to_vec()),
                 (b"b".to_vec(), b"2".to_vec()),
                 (b"c".to_vec(), b"3".to_vec()),
             ]
         );
+
         Ok(())
     }
 
@@ -788,7 +788,7 @@ mod tests {
                 .sstables
                 .iter()
                 .map(|table| table.path().to_path_buf())
-                .collect::<Vec<_>>()
+                .collect_vec()
         };
         assert_eq!(old_paths.len(), 2);
 
@@ -865,14 +865,7 @@ mod tests {
         let inner = store.inner.read().map_err(poisoned)?;
 
         // The map iterates in key order (a, b, c), not write order
-        assert_eq!(
-            inner
-                .map
-                .values()
-                .map(|entry| entry.seq)
-                .collect::<Vec<_>>(),
-            [2, 1, 3]
-        );
+        assert_eq!(inner.map.values().map(|entry| entry.seq).collect_array(), Some([2, 1, 3]));
         assert_eq!(inner.next_seq, 4);
 
         Ok(())
@@ -961,10 +954,10 @@ mod tests {
                         entries.len()
                     );
 
-                    if let [(_, a), (_, b), (_, c)] = entries.as_slice() {
-                        assert_eq!(a, b, "Reader observed a partially applied batch");
-                        assert_eq!(b, c, "Reader observed a partially applied batch");
-                    }
+                    assert!(
+                        entries.iter().map(|(_, v)| v).all_equal(),
+                        "Reader observed a partially applied batch: {entries:?}",
+                    );
                 }
 
                 Ok(())

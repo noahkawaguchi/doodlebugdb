@@ -95,7 +95,7 @@ impl Wal {
         let record = iter::once(RECORD)
             .chain(num_ops.to_le_bytes())
             .chain(framed_ops)
-            .collect::<Vec<_>>()
+            .collect_vec()
             .with_checksum();
 
         self.file.write_all(&record)?;
@@ -241,7 +241,7 @@ mod tests {
         // At every possible truncation length, replay must recover exactly the state as of the
         // last record boundary at or before that length
         for len in 0..=full.len() {
-            let truncated = full.iter().take(len).copied().collect::<Vec<_>>();
+            let truncated = full.iter().take(len).copied().collect_vec();
             fs::write(&path, &truncated)?;
 
             let expected_at_len = boundaries

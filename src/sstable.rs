@@ -295,7 +295,7 @@ impl Footer {
             .chain(self.index_len.to_le_bytes())
             .chain(self.max_seq.to_le_bytes())
             .chain(FORMAT_VERSION.to_le_bytes())
-            .collect::<Vec<_>>()
+            .collect_vec()
             .with_checksum()
             .mutate(|bytes| bytes.extend(MAGIC.to_le_bytes()))
     }
@@ -501,8 +501,9 @@ mod tests {
         assert_eq!(
             fs::read_dir(dir.path())?
                 .map(|entry_res| entry_res.map(|entry| entry.path()))
-                .try_collect::<_, Vec<_>, _>()?,
-            [path]
+                .exactly_one()
+                .map_err(io::Error::other)??,
+            path
         );
 
         Ok(())
@@ -574,12 +575,7 @@ mod tests {
             table
                 .scan(b"key0100", b"key0900")
                 .try_collect::<_, Vec<_>, _>()?,
-            entries
-                .iter()
-                .skip(100)
-                .take(800)
-                .cloned()
-                .collect::<Vec<_>>()
+            entries.iter().skip(100).take(800).cloned().collect_vec()
         );
 
         Ok(())
@@ -709,7 +705,7 @@ mod tests {
                 .chain([0xAB; 8]) // Unknown extra field
                 .chain(u16::MAX.to_le_bytes()) // v65535
                 .chain(trailer.iter().skip(size_of::<u16>()).copied()) // Checksum and magic number
-                .collect::<Vec<_>>(),
+                .collect_vec(),
         )?;
 
         assert_matches!(SsTable::open(&path), Err(e) if e.to_string().contains("version"));
