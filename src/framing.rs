@@ -101,7 +101,7 @@ pub(crate) fn read_entry(reader: &mut impl Read, checksum: &mut u32) -> io::Resu
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Unknown op tag: {other}"),
+                format!("unknown op tag: {other}"),
             ));
         }
     };

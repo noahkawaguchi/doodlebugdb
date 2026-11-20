@@ -34,7 +34,7 @@ const FORMAT_VERSION: u16 = 1;
 /// before relying on anything else about the footer's layout.
 const FOOTER_TRAILER_LEN: usize = size_of::<u16>() + CHECKSUM_LEN + size_of::<u64>();
 
-const _: () = assert!(FOOTER_TRAILER_LEN == 14, "Trailer length must not change between versions");
+const _: () = assert!(FOOTER_TRAILER_LEN == 14, "trailer length must not change between versions");
 
 /// The length of the footer's fields specific to this format version: `index_offset`,
 /// `index_len`, and `max_seq`.
@@ -90,7 +90,7 @@ impl SsTable {
             .iter()
             .map(|entry| entry.seq)
             .max()
-            .ok_or_else(|| invalid_input("Can't write an empty SSTable"))?;
+            .ok_or_else(|| invalid_input("can't write an empty SSTable"))?;
 
         let mut file_bytes = Vec::new();
         let mut index = Vec::new();
@@ -322,7 +322,7 @@ impl Footer {
         // relied on until the version is known to be this one
         if version != FORMAT_VERSION {
             return Err(invalid_data(format!(
-                "Unsupported SSTable format version: expected {FORMAT_VERSION}, got {version}"
+                "unsupported SSTable format version: expected {FORMAT_VERSION}, got {version}"
             )));
         }
 
@@ -529,7 +529,7 @@ mod tests {
 
         let table = SsTable::open(&path)?;
         let block_count = table.index.len();
-        assert!(block_count > 1, "Expected multiple blocks, got {block_count}");
+        assert!(block_count > 1, "expected multiple blocks, got {block_count}");
 
         assert_eq!(table.entries().try_collect::<_, Vec<_>, _>()?, entries);
 
@@ -644,7 +644,7 @@ mod tests {
         let (first, last) = entries
             .first()
             .zip(entries.last())
-            .ok_or_else(|| io::Error::other("Expected nonempty entries"))?;
+            .ok_or_else(|| io::Error::other("expected nonempty entries"))?;
 
         assert_matches!(table.get(first.key()), Err(e) if e.kind() == io::ErrorKind::InvalidData);
         assert_eq!(table.get(last.key())?.as_ref(), Some(last));
@@ -672,7 +672,7 @@ mod tests {
             &path,
             index_offset
                 .checked_add(size_of::<u32>())
-                .ok_or_else(|| io::Error::other("Index offset overflowed"))?,
+                .ok_or_else(|| io::Error::other("index offset overflowed"))?,
         )?;
 
         assert_matches!(SsTable::open(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData);
@@ -691,7 +691,7 @@ mod tests {
             .len()
             .checked_sub(FOOTER_TRAILER_LEN)
             .and_then(|start| bytes.split_at_checked(start))
-            .ok_or_else(|| io::Error::other("Table shorter than a footer trailer"))?;
+            .ok_or_else(|| io::Error::other("table shorter than a footer trailer"))?;
 
         // Simulate a future version that added a field to the footer. The checksum stays in the
         // trailer, but it would cover a longer range than this version knows about (and in this

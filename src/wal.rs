@@ -59,7 +59,7 @@ impl Wal {
             if tag[0] != RECORD {
                 return Some(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("Unknown WAL record tag: {}", tag[0]),
+                    format!("unknown WAL record tag: {}", tag[0]),
                 )));
             }
 
@@ -253,7 +253,7 @@ mod tests {
             assert_eq!(
                 Wal::open(&path)?.replay()?,
                 expected_at_len,
-                "Mismatch at truncation length {len}"
+                "mismatch at truncation length {len}"
             );
         }
 
@@ -316,7 +316,7 @@ mod tests {
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "Log shorter than expected position of value length",
+                    "log shorter than expected position of value length",
                 )
             })?;
 

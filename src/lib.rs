@@ -1,5 +1,5 @@
 #[cfg(not(unix))]
-compile_error!("This crate only supports Unix, as its durability relies on directory fsync");
+compile_error!("this crate only supports Unix, as its durability relies on directory fsync");
 
 pub use store::{Store, WriteBatch};
 
@@ -61,7 +61,7 @@ fn compare_checksums(expected: u32, actual: u32, location: &str) -> io::Result<(
     (expected == actual).then_some(()).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Checksum mismatch ({location}): expected {expected}, got {actual}"),
+            format!("checksum mismatch ({location}): expected {expected}, got {actual}"),
         )
     })
 }

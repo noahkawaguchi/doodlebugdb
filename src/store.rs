@@ -72,7 +72,7 @@ impl Inner {
         let end_seq = u64::try_from(ops.len())
             .ok()
             .and_then(|len| start_seq.checked_add(len))
-            .ok_or_else(|| io::Error::other("Sequence number overflowed"))?;
+            .ok_or_else(|| io::Error::other("sequence number overflowed"))?;
 
         let entries = (start_seq..end_seq)
             .zip(ops)
@@ -122,13 +122,13 @@ impl WriteBatch {
     #[must_use]
     pub fn new() -> Self { Self::default() }
 
-    #[must_use = "Consumes `self` and returns updated batch"]
+    #[must_use = "consumes `self` and returns updated batch"]
     pub fn put(mut self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Self {
         self.ops.push(Op::Put(key.into(), value.into()));
         self
     }
 
-    #[must_use = "Consumes `self` and returns updated batch"]
+    #[must_use = "consumes `self` and returns updated batch"]
     pub fn delete(mut self, key: impl Into<Vec<u8>>) -> Self {
         self.ops.push(Op::Delete(key.into()));
         self
@@ -177,7 +177,7 @@ impl Store {
             .max()
             .map(|max| {
                 max.checked_add(1)
-                    .ok_or_else(|| io::Error::other("Sequence number overflowed"))
+                    .ok_or_else(|| io::Error::other("sequence number overflowed"))
             })
             .transpose()?
             .unwrap_or_default();
@@ -372,7 +372,7 @@ impl Store {
     }
 }
 
-fn poisoned<T>(_: PoisonError<T>) -> io::Error { io::Error::other("Lock poisoned") }
+fn poisoned<T>(_: PoisonError<T>) -> io::Error { io::Error::other("lock poisoned") }
 
 /// Finds every SSTable left over from a prior run for the store at `base_path`, i.e. every sibling
 /// file named `<base_path>.sst.<id>`, sorted oldest (lowest ID) first.
@@ -389,14 +389,14 @@ fn find_sstable_paths(base_path: &Path) -> io::Result<Vec<(usize, PathBuf)>> {
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("Store path has no file name: {}", base_path.display()),
+                    format!("store path has no file name: {}", base_path.display()),
                 )
             })?
             .to_str()
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("Store path's file name is not valid UTF-8: {}", base_path.display()),
+                    format!("store path's file name is not valid UTF-8: {}", base_path.display()),
                 )
             })?
     );
@@ -668,7 +668,7 @@ mod tests {
                 .sstables
                 .len(),
             2,
-            "Flushing after reopen should add a new table file, not overwrite the old one"
+            "flushing after reopen should add a new table file, not overwrite the old one"
         );
 
         Ok(())
@@ -802,7 +802,7 @@ mod tests {
             assert_matches!(
                 fs::metadata(&path),
                 Err(e) if e.kind() == io::ErrorKind::NotFound,
-                "Old table file should have been removed"
+                "old table file should have been removed"
             );
         }
 
@@ -822,7 +822,7 @@ mod tests {
         assert_eq!(store.get(b"a")?, None);
         assert!(
             store.inner.read().map_err(poisoned)?.sstables.is_empty(),
-            "Fully deleted key should leave no tables after compaction"
+            "fully deleted key should leave no tables after compaction"
         );
 
         Ok(())
@@ -844,7 +844,7 @@ mod tests {
         assert_eq!(
             store.inner.read().map_err(poisoned)?.sstables.len(),
             1,
-            "A live value should survive compaction as one table"
+            "a live value should survive compaction as one table"
         );
 
         Ok(())
@@ -950,13 +950,13 @@ mod tests {
 
                     assert!(
                         entries.is_empty() || entries.len() == 3,
-                        "Reader observed a partially applied batch (saw {} of 3 keys)",
+                        "reader observed a partially applied batch (saw {} of 3 keys)",
                         entries.len()
                     );
 
                     assert!(
                         entries.iter().map(|(_, v)| v).all_equal(),
-                        "Reader observed a partially applied batch: {entries:?}",
+                        "reader observed a partially applied batch: {entries:?}",
                     );
                 }
 
@@ -966,11 +966,11 @@ mod tests {
 
         writer
             .join()
-            .map_err(|_| io::Error::other("Writer thread panicked"))??;
+            .map_err(|_| io::Error::other("writer thread panicked"))??;
 
         reader
             .join()
-            .map_err(|_| io::Error::other("Reader thread panicked"))??;
+            .map_err(|_| io::Error::other("reader thread panicked"))??;
 
         Ok(())
     }
