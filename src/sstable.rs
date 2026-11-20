@@ -1,6 +1,6 @@
 use {
     crate::{
-        LeNum as _, Mutate as _, WithChecksum as _, compare_checksums,
+        LeNum as _, Mutate as _, WithChecksum as _, compare_checksums, ensure,
         framing::{self, Entry},
         sync_parent_dir,
     },
@@ -269,9 +269,11 @@ impl BlockHandle {
 
         // Lookups will rely on the index to decide which block could hold a key, so the index must
         // agree with what each block actually holds
-        (entries.last().map(Entry::key) == Some(self.last_key.as_slice()))
-            .then_some(entries)
-            .ok_or_else(|| invalid_data("SSTable index doesn't match the block it points to"))
+        ensure(entries.last().map(Entry::key) == Some(self.last_key.as_slice()), || {
+            invalid_data("SSTable index doesn't match the block it points to")
+        })?;
+
+        Ok(entries)
     }
 }
 
@@ -314,17 +316,17 @@ impl Footer {
         let version = u16::read_from(&mut trailer)?;
         let checksum = u32::read_from(&mut trailer)?;
 
-        if u64::read_from(&mut trailer)? != MAGIC {
-            return Err(invalid_data("SSTable footer is missing or torn (wrong magic number)"));
-        }
+        ensure(u64::read_from(&mut trailer)? == MAGIC, || {
+            invalid_data("SSTable footer is missing or torn (wrong magic number)")
+        })?;
 
         // The rest of the footer's layout can differ between format versions, so it can't be
         // relied on until the version is known to be this one
-        if version != FORMAT_VERSION {
-            return Err(invalid_data(format!(
+        ensure(version == FORMAT_VERSION, || {
+            invalid_data(format!(
                 "unsupported SSTable format version: expected {FORMAT_VERSION}, got {version}"
-            )));
-        }
+            ))
+        })?;
 
         let mut checksummed = bytes
             .len()

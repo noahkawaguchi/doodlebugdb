@@ -15,6 +15,11 @@ use std::{fs::File, io, path::Path};
 #[cfg(doctest)]
 struct ReadmeDoctests;
 
+/// # Errors
+///
+/// Returns `Err` by evaluating `f` if `cond` is `false`.
+fn ensure<E>(cond: bool, f: impl FnOnce() -> E) -> Result<(), E> { cond.ok_or_else(f) }
+
 /// Returns the directory containing `path`, treating a bare filename as being in the current
 /// directory.
 fn parent_dir(path: &Path) -> &Path {
@@ -58,7 +63,7 @@ impl_le_num!(u16, u32, u64);
 ///
 /// Returns `Err` if `expected != actual`, including `location` in the error message.
 fn compare_checksums(expected: u32, actual: u32, location: &str) -> io::Result<()> {
-    (expected == actual).then_some(()).ok_or_else(|| {
+    ensure(expected == actual, || {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("checksum mismatch ({location}): expected {expected}, got {actual}"),
