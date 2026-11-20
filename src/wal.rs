@@ -248,8 +248,7 @@ mod tests {
                 .iter()
                 .take_while(|(boundary_len, _)| *boundary_len <= len)
                 .last()
-                .map(|(_, map)| map.clone())
-                .unwrap_or_default();
+                .map_or_default(|(_, map)| map.clone());
 
             assert_eq!(
                 Wal::open(&path)?.replay()?,

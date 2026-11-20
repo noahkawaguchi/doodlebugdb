@@ -530,7 +530,7 @@ mod tests {
     fn scan_over_empty_range_yields_nothing() -> io::Result<()> {
         let (_dir, _, store) = open_temp()?;
         store.put(b"a".to_vec(), b"1".to_vec())?;
-        assert!(store.scan(b"x", b"y")?.is_empty());
+        assert_eq!(store.scan(b"x", b"y")?, [] as [(Vec<u8>, Vec<u8>); 0]);
         Ok(())
     }
 
