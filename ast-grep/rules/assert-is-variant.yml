@@ -1,0 +1,32 @@
+id: assert-is-variant
+language: Rust
+severity: warning
+message: use `assert_eq!` or `assert_matches!` to show the value on failure
+rule:
+  kind: macro_invocation
+  all:
+    - has:
+        field: macro
+        # Match `assert` and `debug_assert`, optionally path-qualified as in
+        # `std::assert`
+        regex: "(^|::)(debug_)?assert$"
+    - has:
+        kind: token_tree
+        # Check only direct children of the argument list, ignoring calls nested
+        # inside other calls, struct literals, or closures
+        has:
+          kind: identifier
+          # Match the `Option` and `Result` variant checks along with their
+          # `_and` forms, but not other methods such as `is_none_or`
+          regex: "^is_(none|some|ok|err)(_and)?$"
+          # Exclude free functions by requiring either a preceding dot or a
+          # path through `Option` or `Result`
+          follows:
+            any:
+              - regex: '^\.$'
+              - regex: "^::$"
+                follows: { regex: "^(Option|Result)$" }
+          # Exclude fields by requiring a following argument list
+          precedes: { kind: token_tree, regex: '^\(' }
+          # Ignore the format arguments that follow the first comma
+          not: { follows: { stopBy: end, regex: "^,$" } }

@@ -1,0 +1,59 @@
+id: assert-is-variant
+valid:
+  # Already using a macro that prints the value
+  - assert_eq!(x, None);
+  - assert_matches!(r, Err(_));
+  # Different anti-pattern, not covered by this rule
+  - assert_eq!(x.is_none(), true);
+  # Not an assertion macro
+  - println!("{}", x.is_none());
+  - my_assert!(x.is_none());
+  # Similarly named methods that are not plain variant checks
+  - assert!(x.is_none_or(|v| v > 1));
+  - assert!(x.is_empty());
+  # Field access or free function rather than a method call
+  - assert!(s.is_none);
+  - assert!(is_none(x));
+  - assert!(my_mod::is_none(x));
+  # Nested inside a call, struct literal, or closure
+  - assert!(foo(x.is_none()));
+  - 'assert!(S { flag: x.is_none() }.ok());'
+  - assert!(v.iter().all(|x| x.is_none()));
+  # Only in the message arguments
+  - assert!(cond, "{}", x.is_none());
+  - assert!(cond, "x.is_none() failed");
+invalid:
+  # Each variant check
+  - assert!(x.is_none());
+  - assert!(x.is_some());
+  - assert!(r.is_ok());
+  - assert!(r.is_err());
+  - assert!(x.is_some_and(|v| v > 1));
+  - assert!(r.is_ok_and(|v| v > 1));
+  - assert!(r.is_err_and(|e| e.kind() == K));
+  # Message arguments and trailing commas
+  - assert!(x.is_none(), "should be `None`");
+  - assert!(x.is_none(), "{} {}", a, b);
+  - assert!(x.is_none(),);
+  # Other assertion macros and paths
+  - debug_assert!(x.is_none());
+  - std::assert!(x.is_none());
+  - core::debug_assert!(x.is_none());
+  # Path-qualified method calls
+  - assert!(Option::is_none(&x));
+  - assert!(Result::is_err(&r));
+  - assert!(std::option::Option::is_some(&x));
+  # Complex receivers
+  - assert!(f(1, 2).is_none());
+  - assert!(self.map.get(&k).is_none());
+  - assert!(x?.is_none());
+  # Combined with operators
+  - assert!(!x.is_none());
+  - assert!(a && b.is_none());
+  - assert!(r.is_err() || s.is_err());
+  # Split across lines
+  - |
+    assert!(
+        thing
+            .is_none()
+    );
