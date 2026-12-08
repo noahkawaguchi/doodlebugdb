@@ -1,1 +1,18 @@
 doc-valid-idents = ["SSTable", "SSTables", ".."]
+
+[[disallowed-methods]]
+path        = "std::os::fd::AsRawFd::as_raw_fd"
+reason      = "tie the fd to the original object's lifetime by strictly borrowing it"
+replacement = "as_fd"
+
+[[disallowed-methods]]
+path   = "std::fs::exists"
+reason = "attempt the operation directly and handle the error to avoid TOCTOU bugs"
+
+[[disallowed-methods]]
+path   = "std::path::Path::exists"
+reason = "attempt the operation directly and handle the error to avoid TOCTOU bugs"
+
+[[disallowed-methods]]
+path   = "std::path::Path::try_exists"
+reason = "attempt the operation directly and handle the error to avoid TOCTOU bugs"

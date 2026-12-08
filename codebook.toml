@@ -1,6 +1,7 @@
 words = [
     "EOF",
     "README's",
+    "TOCTOU",
     "WAL's",
     "checksummed",
     "clippy",
