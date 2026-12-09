@@ -8,18 +8,21 @@ test *ARGS:
     cargo test {{ everything-flags }} {{ ARGS }}
     cargo test --workspace --doc {{ ARGS }}
 
-# Lint with Clippy (denying warnings) and ast-grep (all rules set to error severity)
+# Lint with Clippy, ast-grep, and Tombi (warnings as errors)
 lint:
     CARGO_BUILD_WARNINGS=deny cargo clippy {{ everything-flags }}
     ast-grep test && ast-grep scan --error
+    tombi lint --error-on-warnings
 
-# Check formatting
+# Check formatting with rustfmt and Tombi
 fmt-check:
     RUSTUP_TOOLCHAIN=nightly cargo fmt --all --check && echo 'Formatting check passed'
+    tombi format --error-on-warnings --check --diff
 
-# Apply formatting changes
+# Apply formatting changes with rustfmt and Tombi
 fmt:
     RUSTUP_TOOLCHAIN=nightly cargo fmt --all
+    tombi format --diff
 
 # Check spelling with Codebook
 spell-check:

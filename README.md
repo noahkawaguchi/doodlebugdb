@@ -84,6 +84,7 @@ The on-disk formats are documented on the [`Wal`](src/wal.rs) and [`SsTable`](sr
     - If formatting, also install nightly: `rustup toolchain install nightly`
   - The command runner [Just](https://github.com/casey/just)
   - [ast-grep](https://github.com/ast-grep/ast-grep) (only if linting)
+  - [Tombi](https://github.com/tombi-toml/tombi) (only if linting/formatting)
   - [Codebook](https://github.com/blopker/codebook) (only if spell checking)
 
 The [`justfile`](justfile) includes the following recipes for development. Lints forbid `unsafe` code, explicit and implicit panics, and various other constructs as defined in [`Cargo.toml`](Cargo.toml).

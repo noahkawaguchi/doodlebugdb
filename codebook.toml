@@ -2,6 +2,7 @@ words = [
     "EOF",
     "README's",
     "TOCTOU",
+    "Tombi",
     "WAL's",
     "checksummed",
     "clippy",
@@ -22,7 +23,5 @@ words = [
     "sstables",
     "vecs",
 ]
-ignore_paths = [
-    "Cargo.lock",
-    "flake.lock",
-]
+
+ignore_paths = ["Cargo.lock", "flake.lock"]
