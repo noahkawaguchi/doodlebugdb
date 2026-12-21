@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 crc32c    = "0.6.8"
-itertools = "0.15.0"
+itertools = "0.16.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"
