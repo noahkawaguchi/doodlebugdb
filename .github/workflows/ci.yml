@@ -1,0 +1,83 @@
+name: CI
+
+permissions: { contents: read }
+
+on:
+  push: { branches: [main] }
+  pull_request: { branches: [main] }
+  workflow_dispatch: {}
+
+jobs:
+  test:
+    strategy: &os-matrix
+      fail-fast: false
+      matrix: { os: [ubuntu-26.04-arm, ubuntu-26.04, macos-26] }
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with: { persist-credentials: false }
+
+      - &nix-install
+        name: Install Nix
+        uses: nixbuild/nix-quick-install-action@v35
+
+      - &nix-cache
+        name: Cache Nix store
+        uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: >-
+            nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.nix',
+            '**/flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+
+      # Load the flake's devShell environment so rust-cache finds the correct
+      # rustc version
+      - &nix-develop
+        name: Load flake devShell
+        uses: nicknovitski/nix-develop@v1
+
+      - &rust-cache
+        name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: just test
+
+  lint:
+    strategy: *os-matrix
+    runs-on: ${{ matrix.os }}
+    steps:
+      - *checkout
+      - *nix-install
+      - *nix-cache
+      - *nix-develop
+      - *rust-cache
+      - name: Run lints
+        run: just lint
+
+  fmt-check:
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - *checkout
+      - *nix-install
+      - *nix-cache
+      - name: Check formatting
+        run: nix develop --command just fmt-check
+
+  spell-check:
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - *checkout
+      - *nix-install
+      - *nix-cache
+      - name: Check spelling
+        run: nix develop --command just spell-check
+
+  all-checks:
+    runs-on: ubuntu-slim
+    permissions: {}
+    needs: [test, lint, fmt-check, spell-check]
+    steps:
+      - run: echo 'All checks passed!'

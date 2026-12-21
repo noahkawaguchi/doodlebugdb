@@ -1,6 +1,7 @@
 words = [
     "Clippy",
     "README's",
+    "Swatinem",
     "TOCTOU",
     "Tombi",
     "WAL's",
@@ -12,6 +13,8 @@ words = [
     "fsync'd",
     "memtable",
     "misparsed",
+    "nicknovitski",
+    "nixbuild",
     "rustfmt",
     "rustup",
     "seqs",

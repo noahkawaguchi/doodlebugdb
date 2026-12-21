@@ -95,5 +95,5 @@ just lint        # Run lints
 just fmt-check   # Check formatting
 just fmt         # Apply formatting
 just spell-check # Check spelling
-just all-checks  # Run tests, lints, format checking, and spell checking
+just ci-checks   # Run tests, lints, format checking, and spell checking
 ```

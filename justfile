@@ -1,7 +1,7 @@
 everything-flags := '--workspace --all-targets'
 
-# Run tests, lints, format checking, and spell checking
-all-checks: (test '--quiet') lint fmt-check spell-check
+# Run tests, lints, format checking, and spell checking to match CI
+ci-checks: (test '--quiet') lint fmt-check spell-check
 
 # Run tests (including doctests)
 test *ARGS:
