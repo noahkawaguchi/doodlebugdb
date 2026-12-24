@@ -76,8 +76,18 @@ jobs:
         run: nix develop --command just spell-check
 
   all-checks:
+    # Run the job even if a dependency fails or the workflow is canceled so it
+    # can serve as the single required check
+    if: always()
+    needs: [test, lint, fmt-check, spell-check]
     runs-on: ubuntu-slim
     permissions: {}
-    needs: [test, lint, fmt-check, spell-check]
     steps:
+      - name: Fail the job if dependencies did not all pass
+        if: >-
+          contains(needs.*.result, 'failure')
+          || contains(needs.*.result, 'cancelled')
+          || contains(needs.*.result, 'skipped')
+        run: exit 1
+
       - run: echo 'All checks passed!'
