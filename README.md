@@ -1,5 +1,8 @@
 # DoodlebugDB
 
+[![CI](https://github.com/noahkawaguchi/doodlebugdb/actions/workflows/ci.yml/badge.svg)](https://github.com/noahkawaguchi/doodlebugdb/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/noahkawaguchi/doodlebugdb)](https://github.com/noahkawaguchi/doodlebugdb/releases)
+
 DoodlebugDB is an embedded, persistent, ordered key-value store, built as a log-structured merge (LSM) tree. The project focuses on correctness guarantees (below) backed by tests and strict code style.
 
 ## Table of Contents
