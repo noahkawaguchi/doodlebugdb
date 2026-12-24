@@ -15,11 +15,13 @@ words = [
     "misparsed",
     "nicknovitski",
     "nixbuild",
+    "pipefail",
     "rustfmt",
     "rustup",
     "seqs",
     "sstable",
     "sstables",
+    "taiki",
     "vecs",
 ]
 
