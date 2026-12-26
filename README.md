@@ -1,5 +1,8 @@
 # DoodlebugDB
 
+[![CI](https://github.com/noahkawaguchi/doodlebugdb/actions/workflows/ci.yml/badge.svg)](https://github.com/noahkawaguchi/doodlebugdb/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/noahkawaguchi/doodlebugdb)](https://github.com/noahkawaguchi/doodlebugdb/releases)
+
 DoodlebugDB is an embedded, persistent, ordered key-value store, built as a log-structured merge (LSM) tree. The project focuses on correctness guarantees (below) backed by tests and strict code style.
 
 ## Table of Contents
@@ -8,7 +11,7 @@ DoodlebugDB is an embedded, persistent, ordered key-value store, built as a log-
 2. [Guarantees](#guarantees)
 3. [Architecture](#architecture)
 4. [Current Limitations](#current-limitations)
-5. [Development](#development)
+5. [Development and CI](#development-and-ci)
 
 ## Usage
 
@@ -76,24 +79,32 @@ The on-disk formats are documented on the [`Wal`](src/wal.rs) and [`SsTable`](sr
 - Unix only. Durability relies on POSIX directory `fsync` for durable renames and removals, and table reads use positional reads (`pread`) so they can share a file handle without a lock.
 - No snapshots or transactions yet.
 
-## Development
+## Development and CI
+
+### Prerequisites
 
 - If using [Nix](https://github.com/NixOS/nix), the flake provides the toolchain.
 - If not using Nix, install:
   - The [Rust toolchain](https://rust-lang.org/tools/install/)
     - If formatting, also install nightly: `rustup toolchain install nightly`
   - The command runner [Just](https://github.com/casey/just)
-  - [ast-grep](https://github.com/ast-grep/ast-grep) (only if linting)
-  - [Tombi](https://github.com/tombi-toml/tombi) (only if linting/formatting)
-  - [Codebook](https://github.com/blopker/codebook) (only if spell checking)
+  - [ast-grep](https://github.com/ast-grep/ast-grep) (if linting)
+  - [Tombi](https://github.com/tombi-toml/tombi) (if linting/formatting)
+  - [Codebook](https://github.com/blopker/codebook) (if spell checking)
 
-The [`justfile`](justfile) includes the following recipes for development. Lints forbid `unsafe` code, explicit and implicit panics, and various other constructs as defined in [`Cargo.toml`](Cargo.toml).
+### Tests and Static Checks
+
+The [`justfile`](justfile) includes the following recipes for development. Lints forbid `unsafe` code, explicit and implicit panics, and various other constructs as defined in [`Cargo.toml`](Cargo.toml). All checks must pass in CI (defined in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)) before changes can be merged into `main`.
 
 ```sh
-just test        # Run tests
-just lint        # Run lints
-just fmt-check   # Check formatting
-just fmt         # Apply formatting
-just spell-check # Check spelling
-just ci-checks   # Run tests, lints, format checking, and spell checking
+just test         # Run tests
+just lint         # Run lints
+just fmt-check    # Check formatting
+just fmt          # Apply formatting
+just spell-check  # Check spelling
+just ci-checks    # Run tests, lints, format checking, and spell checking
 ```
+
+### Changelog and Releases
+
+User-facing changes are documented in the `[Unreleased]` section of [`CHANGELOG.md`](CHANGELOG.md) during development. Cutting a release involves bumping `package.version` in [`Cargo.toml`](Cargo.toml), running any command that propagates the change to `Cargo.lock` (e.g. `cargo update --workspace`), and creating a matching release section in `CHANGELOG.md` from the previously unreleased changes. CI automatically creates a new Git tag and GitHub release when a PR with these changes is merged into `main`.
