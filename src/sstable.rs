@@ -27,7 +27,7 @@ const MAGIC: u64 = 0xD00D_1EB0_6DB5_57AB;
 
 /// Bumped whenever the file format changes, so a table in an older format is rejected clearly
 /// rather than misparsed.
-const FORMAT_VERSION: u16 = 1;
+const FORMAT_VERSION: u16 = 2;
 
 /// The length of the footer's trailer: `version`, `checksum`, and `magic`. The trailer is laid out
 /// the same in every format version, so it can always be found at the end of the file and read
@@ -38,7 +38,7 @@ const _: () = assert!(FOOTER_TRAILER_LEN == 14, "trailer length must not change 
 
 /// The length of the footer's fields specific to this format version: `index_offset`,
 /// `index_len`, and `max_seq`.
-const FOOTER_FIELDS_LEN: usize = size_of::<u64>() + size_of::<u32>() + size_of::<u64>();
+const FOOTER_FIELDS_LEN: usize = size_of::<u64>() + size_of::<u64>() + size_of::<u64>();
 
 /// The length of the part of the footer covered by its checksum: its fields and `version`.
 const FOOTER_CHECKSUMMED_LEN: usize = FOOTER_FIELDS_LEN + size_of::<u16>();
@@ -55,13 +55,13 @@ const FOOTER_LEN_U64: u64 = FOOTER_LEN as _;
 ///
 /// - File framing: `[data block]*[index block][footer]`
 ///   - Data block framing: `[entry]*[checksum: u32]`
-///     - Entry framing: `[seq: u64][tag: u8][key_len: u32][key][value_len: u32][value]`
+///     - Entry framing: `[seq: u64][tag: u8][key_len: u64][key][value_len: u64][value]`
 ///       - Delete entries omit the value fields
 ///   - Index block framing: `[block handle]*[checksum: u32]`, with one handle per data block, in
 ///     order
-///     - Block handle framing: `[last_key_len: u32][last_key][offset: u64][len: u32]`, where
+///     - Block handle framing: `[last_key_len: u64][last_key][offset: u64][len: u64]`, where
 ///       `offset` and `len` span the whole data block, including its checksum
-///   - Footer framing: `[index_offset: u64][index_len: u32][max_seq: u64][version: u16][checksum:
+///   - Footer framing: `[index_offset: u64][index_len: u64][max_seq: u64][version: u16][checksum:
 ///     u32][magic: u64]`
 /// - Each `checksum` is the CRC-32C of every preceding byte in its block or footer
 /// - All scalars are little endian
@@ -106,7 +106,7 @@ impl SsTable {
                 let handle = BlockHandle {
                     last_key: entry.key().to_vec(),
                     offset: u64::try_from(file_bytes.len()).map_err(invalid_input)?,
-                    len: u32::try_from(block_bytes.len()).map_err(invalid_input)?,
+                    len: u64::try_from(block_bytes.len()).map_err(invalid_input)?,
                 };
 
                 index.extend(handle.framed_bytes()?);
@@ -118,7 +118,7 @@ impl SsTable {
 
         let footer = Footer {
             index_offset: u64::try_from(file_bytes.len()).map_err(invalid_input)?,
-            index_len: u32::try_from(index_bytes.len()).map_err(invalid_input)?,
+            index_len: u64::try_from(index_bytes.len()).map_err(invalid_input)?,
             max_seq,
         };
 
@@ -234,7 +234,7 @@ struct BlockHandle {
     /// Where the block starts, in bytes from the start of the file.
     offset: u64,
     /// The length of the block in bytes, including its trailing checksum.
-    len: u32,
+    len: u64,
 }
 
 impl BlockHandle {
@@ -255,7 +255,7 @@ impl BlockHandle {
         let offset = u64::read_from(reader)?;
         *checksum = crc32c::crc32c_append(*checksum, &offset.to_le_bytes());
 
-        let len = u32::read_from(reader)?;
+        let len = u64::read_from(reader)?;
         *checksum = crc32c::crc32c_append(*checksum, &len.to_le_bytes());
 
         Ok(Self { last_key, offset, len })
@@ -283,7 +283,7 @@ struct Footer {
     /// Where the index block starts, in bytes from the start of the file.
     index_offset: u64,
     /// The length of the index block in bytes, including its trailing checksum.
-    index_len: u32,
+    index_len: u64,
     /// The highest sequence number of any entry in the table, stored here so it can be recovered
     /// at `open` without reading any data blocks.
     max_seq: u64,
@@ -338,7 +338,7 @@ impl Footer {
         compare_checksums(checksum, crc32c::crc32c(checksummed), "SSTable footer")?;
 
         let index_offset = u64::read_from(&mut checksummed)?;
-        let index_len = u32::read_from(&mut checksummed)?;
+        let index_len = u64::read_from(&mut checksummed)?;
         let max_seq = u64::read_from(&mut checksummed)?;
 
         Ok(Self { index_offset, index_len, max_seq })
@@ -363,7 +363,7 @@ impl Footer {
 fn read_checksummed<T>(
     file: &File,
     offset: u64,
-    len: u32,
+    len: u64,
     location: &str,
     mut read_item: impl FnMut(&mut Cursor<Vec<u8>>, &mut u32) -> io::Result<T>,
 ) -> io::Result<Vec<T>> {
@@ -673,7 +673,7 @@ mod tests {
         flip_byte_at(
             &path,
             index_offset
-                .checked_add(size_of::<u32>())
+                .checked_add(size_of::<u64>())
                 .ok_or_else(|| io::Error::other("index offset overflowed"))?,
         )?;
 

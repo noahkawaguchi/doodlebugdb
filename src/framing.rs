@@ -111,12 +111,12 @@ pub(crate) fn read_entry(reader: &mut impl Read, checksum: &mut u32) -> io::Resu
 
 /// Reads a length-prefixed frame, folding its bytes into `checksum`.
 pub(crate) fn read_frame(reader: &mut impl Read, checksum: &mut u32) -> io::Result<Vec<u8>> {
-    let len = u32::read_from(reader)?;
+    let len = u64::read_from(reader)?;
     *checksum = crc32c::crc32c_append(*checksum, &len.to_le_bytes());
 
     // The length hasn't been verified against a checksum yet, so it could be corrupted. Grow the
     // buffer as bytes are read instead of allocating the claimed length up front.
-    let mut frame = reader.take(len.into());
+    let mut frame = reader.take(len);
     let buf = Vec::new().try_mutate(|b| frame.read_to_end(b).map(|_| ()))?;
 
     // Reading to the end stops at EOF without an error, so check for any bytes still missing
@@ -131,7 +131,7 @@ pub(crate) fn read_frame(reader: &mut impl Read, checksum: &mut u32) -> io::Resu
 
 /// Creates an iterator over the length of `bytes` followed by `bytes` itself.
 pub(crate) fn len_prefixed(bytes: &[u8]) -> io::Result<impl Iterator<Item = u8>> {
-    u32::try_from(bytes.len())
+    u64::try_from(bytes.len())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
         .map(|len| len.to_le_bytes().into_iter().chain(bytes.iter().copied()))
 }
@@ -156,8 +156,8 @@ mod tests {
     #[test]
     fn reading_a_frame_with_an_inflated_len_does_not_request_the_claimed_len() {
         /// Far more than the bytes that follow it, but small enough to be harmless if allocated.
-        const CLAIMED_LEN: u32 = 64 * 1024 * 1024;
-        const CLAIMED_LEN_BYTES: [u8; 4] = CLAIMED_LEN.to_le_bytes();
+        const CLAIMED_LEN: u64 = 64 * 1024 * 1024;
+        const CLAIMED_LEN_BYTES: [u8; size_of::<u64>()] = CLAIMED_LEN.to_le_bytes();
 
         /// Generous enough to not depend on exactly how the buffer grows.
         const REQUEST_LIMIT: usize = 64 * 1024;

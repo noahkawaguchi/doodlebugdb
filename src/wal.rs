@@ -15,7 +15,7 @@ use {
 
 /// Written at the start of every record. Bumped whenever the record or entry format changes, so a
 /// log in another format is rejected clearly rather than misparsed.
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 2;
 
 /// An append-only, `fsync`'d log of atomic groups of `put`/`delete` operations.
 ///
@@ -24,8 +24,8 @@ const FORMAT_VERSION: u8 = 1;
 /// is discarded, not partially applied. If a record has an unsupported format version, or if a
 /// complete record's checksum doesn't match its contents, replay fails with an error.
 ///
-/// - Record framing: `[version: u8][num_ops: u32][entry]*num_ops[checksum: u32]`
-///   - Entry framing: `[seq: u64][tag: u8][key_len: u32][key][value_len: u32][value]`
+/// - Record framing: `[version: u8][num_ops: u64][entry]*num_ops[checksum: u32]`
+///   - Entry framing: `[seq: u64][tag: u8][key_len: u64][key][value_len: u64][value]`
 ///     - Delete entries omit the value fields
 /// - `checksum` is the CRC-32C of every byte of the record from `version` through the last op
 /// - All scalars are little endian
@@ -87,7 +87,7 @@ impl Wal {
     /// Appends `entries` as a single record and `fsync`s it before returning, so the whole group is
     /// durable together or not at all.
     pub(crate) fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
-        let num_ops = u32::try_from(entries.len())
+        let num_ops = u64::try_from(entries.len())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
         let framed_ops = entries
@@ -122,7 +122,7 @@ impl Wal {
     /// many entries, and the trailing checksum. Verifies the checksum against everything read
     /// (including `version`) before the entries are returned.
     fn read_record_body(&mut self, version: u8) -> io::Result<Vec<Entry>> {
-        let num_ops = u32::read_from(&mut self.file)?;
+        let num_ops = u64::read_from(&mut self.file)?;
         let mut checksum =
             crc32c::crc32c_append(crc32c::crc32c(&[version]), &num_ops.to_le_bytes());
 
@@ -328,9 +328,16 @@ mod tests {
         // inherent limitation of record-oriented WALs. The checksum only catches corruption that
         // leaves a record's length fields intact.
 
-        /// Byte offset of the first op's `value_len` field within the record:
-        /// version (1) + `num_ops` (4) + seq (8) + op tag (1) + `key_len` (4) + key (1) = 19
-        const VALUE_LEN_OFFSET: usize = 1 + 4 + 8 + 1 + 4 + 1;
+        /// Byte offset of the first op's `value_len` field within the record.
+        #[rustfmt::skip]
+        const VALUE_LEN_OFFSET: usize
+            = size_of::<u8>()  // `version`
+            + size_of::<u64>() // `num_ops`
+            + size_of::<u64>() // `seq`
+            + size_of::<u8>()  // `tag`
+            + size_of::<u64>() // `key_len`
+            + b"a".len()       // `key`
+            ;
 
         let (_dir, path) = open_temp()?;
 
@@ -341,7 +348,7 @@ mod tests {
         let mut bytes = fs::read(&path)?;
 
         let field = bytes
-            .get_mut(VALUE_LEN_OFFSET..VALUE_LEN_OFFSET + size_of::<u32>())
+            .get_mut(VALUE_LEN_OFFSET..VALUE_LEN_OFFSET + size_of::<u64>())
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -351,7 +358,7 @@ mod tests {
 
         // The largest possible length is safe to use here because the buffer for a frame only grows
         // as bytes are actually read, regardless of the length claimed
-        for (byte, corrupted) in field.iter_mut().zip(u32::MAX.to_le_bytes()) {
+        for (byte, corrupted) in field.iter_mut().zip(u64::MAX.to_le_bytes()) {
             *byte = corrupted;
         }
 
