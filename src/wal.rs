@@ -349,9 +349,9 @@ mod tests {
                 )
             })?;
 
-        // Comfortably larger than the whole file, but small enough that the resulting read doesn't
-        // attempt a roughly 4 GB allocation before reaching EOF like `u32::MAX` would
-        for (byte, corrupted) in field.iter_mut().zip(10_000u32.to_le_bytes()) {
+        // The largest possible length is safe to use here because the buffer for a frame only grows
+        // as bytes are actually read, regardless of the length claimed
+        for (byte, corrupted) in field.iter_mut().zip(u32::MAX.to_le_bytes()) {
             *byte = corrupted;
         }
 
