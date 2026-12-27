@@ -4,6 +4,7 @@ compile_error!("this crate only supports Unix, as its durability relies on direc
 pub use store::{Store, WriteBatch};
 
 mod framing;
+mod infallible;
 mod sstable;
 mod store;
 mod wal;

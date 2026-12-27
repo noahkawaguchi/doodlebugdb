@@ -2,6 +2,7 @@ use {
     crate::{
         LeNum as _, Mutate as _, WithChecksum as _, compare_checksums, ensure,
         framing::{self, Entry},
+        infallible::{U64ToUsize as _, UsizeToU64 as _},
         sync_parent_dir,
     },
     itertools::Itertools as _,
@@ -45,9 +46,6 @@ const FOOTER_CHECKSUMMED_LEN: usize = FOOTER_FIELDS_LEN + size_of::<u16>();
 
 /// The length of the whole footer: its fields and its trailer.
 const FOOTER_LEN: usize = FOOTER_FIELDS_LEN + FOOTER_TRAILER_LEN;
-
-/// The same as `FOOTER_LEN`, but cast to a `u64` at compile time.
-const FOOTER_LEN_U64: u64 = FOOTER_LEN as _;
 
 /// An immutable, sorted, on-disk table of key-value entries, split into checksummed blocks. Only
 /// the footer and index are read and verified at `open` and held in memory. Each data block is read
@@ -97,7 +95,7 @@ impl SsTable {
         let mut block = Vec::new();
 
         for (position, entry) in entries.iter().with_position() {
-            block.extend(entry.framed_bytes()?);
+            block.extend(entry.framed_bytes());
 
             // Close the block once it's full, or once there are no entries left to fill it
             if block.len() >= BLOCK_TARGET_LEN || position.is_last() {
@@ -105,11 +103,11 @@ impl SsTable {
 
                 let handle = BlockHandle {
                     last_key: entry.key().to_vec(),
-                    offset: u64::try_from(file_bytes.len()).map_err(invalid_input)?,
-                    len: u64::try_from(block_bytes.len()).map_err(invalid_input)?,
+                    offset: file_bytes.len().to_u64(),
+                    len: block_bytes.len().to_u64(),
                 };
 
-                index.extend(handle.framed_bytes()?);
+                index.extend(handle.framed_bytes());
                 file_bytes.extend(block_bytes);
             }
         }
@@ -117,8 +115,8 @@ impl SsTable {
         let index_bytes = index.with_checksum();
 
         let footer = Footer {
-            index_offset: u64::try_from(file_bytes.len()).map_err(invalid_input)?,
-            index_len: u64::try_from(index_bytes.len()).map_err(invalid_input)?,
+            index_offset: file_bytes.len().to_u64(),
+            index_len: index_bytes.len().to_u64(),
             max_seq,
         };
 
@@ -154,7 +152,7 @@ impl SsTable {
         let footer_offset = file
             .metadata()?
             .len()
-            .checked_sub(FOOTER_LEN_U64)
+            .checked_sub(FOOTER_LEN.to_u64())
             .ok_or_else(|| invalid_data("SSTable is too short to contain a footer"))?;
 
         let footer = Footer::parse(&read_at(&file, footer_offset, FOOTER_LEN, "SSTable footer")?)?;
@@ -240,12 +238,10 @@ struct BlockHandle {
 impl BlockHandle {
     /// Creates an iterator over the bytes of the length-prefixed last key, the offset, and the
     /// length.
-    fn framed_bytes(&self) -> io::Result<impl Iterator<Item = u8>> {
-        framing::len_prefixed(&self.last_key).map(|key_bytes| {
-            key_bytes
-                .chain(self.offset.to_le_bytes())
-                .chain(self.len.to_le_bytes())
-        })
+    fn framed_bytes(&self) -> impl Iterator<Item = u8> {
+        framing::len_prefixed(&self.last_key)
+            .chain(self.offset.to_le_bytes())
+            .chain(self.len.to_le_bytes())
     }
 
     /// Reads a single handle, folding its bytes into `checksum`.
@@ -367,13 +363,13 @@ fn read_checksummed<T>(
     location: &str,
     mut read_item: impl FnMut(&mut Cursor<Vec<u8>>, &mut u32) -> io::Result<T>,
 ) -> io::Result<Vec<T>> {
-    let bytes = read_at(file, offset, usize::try_from(len).map_err(invalid_data)?, location)?;
+    let bytes = read_at(file, offset, len.to_usize(), location)?;
 
     let payload_len = bytes
         .len()
         .checked_sub(CHECKSUM_LEN)
         .ok_or_else(|| invalid_data(format!("{location} is too short to contain a checksum")))
-        .and_then(|len_usize| u64::try_from(len_usize).map_err(invalid_data))?;
+        .map(usize::to_u64)?;
 
     let mut cursor = Cursor::new(bytes);
     let mut checksum = 0u32;
@@ -665,8 +661,7 @@ mod tests {
         SsTable::write(&path, &many_entries())?;
 
         let bytes = fs::read(&path)?;
-        let index_offset =
-            usize::try_from(Footer::parse(&bytes)?.index_offset).map_err(invalid_data)?;
+        let index_offset = Footer::parse(&bytes)?.index_offset.to_usize();
 
         // Skip past the first handle's key length, so the flip lands in its key and must be caught
         // by the checksum rather than by a length running past the end of the index

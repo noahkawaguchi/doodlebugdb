@@ -1,5 +1,5 @@
 use {
-    crate::{LeNum as _, Mutate as _, ensure},
+    crate::{LeNum as _, Mutate as _, ensure, infallible::UsizeToU64 as _},
     std::{
         io::{self, Read},
         iter,
@@ -34,15 +34,15 @@ impl Op {
 
     /// Creates an iterator over the bytes of the tag, the length-prefixed key, and if `Put`, the
     /// length-prefixed value.
-    fn framed_bytes(&self) -> io::Result<impl Iterator<Item = u8>> {
+    fn framed_bytes(&self) -> impl Iterator<Item = u8> {
         let (tag, key, maybe_value_bytes) = match self {
-            Self::Put(key, value) => (PUT, key, Some(len_prefixed(value)?)),
+            Self::Put(key, value) => (PUT, key, Some(len_prefixed(value))),
             Self::Delete(key) => (DELETE, key, None),
         };
 
-        Ok(iter::once(tag)
-            .chain(len_prefixed(key)?)
-            .chain(maybe_value_bytes.into_iter().flatten()))
+        iter::once(tag)
+            .chain(len_prefixed(key))
+            .chain(maybe_value_bytes.into_iter().flatten())
     }
 }
 
@@ -61,10 +61,11 @@ impl Entry {
     pub(crate) fn key(&self) -> &[u8] { self.op.key() }
 
     /// Creates an iterator over the bytes of the sequence number followed by the framed op.
-    pub(crate) fn framed_bytes(&self) -> io::Result<impl Iterator<Item = u8>> {
-        self.op
-            .framed_bytes()
-            .map(|op_bytes| self.seq.to_le_bytes().into_iter().chain(op_bytes))
+    pub(crate) fn framed_bytes(&self) -> impl Iterator<Item = u8> {
+        self.seq
+            .to_le_bytes()
+            .into_iter()
+            .chain(self.op.framed_bytes())
     }
 }
 
@@ -130,10 +131,13 @@ pub(crate) fn read_frame(reader: &mut impl Read, checksum: &mut u32) -> io::Resu
 }
 
 /// Creates an iterator over the length of `bytes` followed by `bytes` itself.
-pub(crate) fn len_prefixed(bytes: &[u8]) -> io::Result<impl Iterator<Item = u8>> {
-    u64::try_from(bytes.len())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
-        .map(|len| len.to_le_bytes().into_iter().chain(bytes.iter().copied()))
+pub(crate) fn len_prefixed(bytes: &[u8]) -> impl Iterator<Item = u8> {
+    bytes
+        .len()
+        .to_u64()
+        .to_le_bytes()
+        .into_iter()
+        .chain(bytes.iter().copied())
 }
 
 #[cfg(test)]

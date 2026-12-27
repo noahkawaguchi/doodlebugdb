@@ -2,6 +2,7 @@ use {
     crate::{
         Mutate as _,
         framing::{Entry, Op},
+        infallible::UsizeToU64 as _,
         parent_dir,
         sstable::SsTable,
         sync_parent_dir,
@@ -69,9 +70,8 @@ impl Inner {
     fn apply(&mut self, ops: Vec<Op>) -> io::Result<()> {
         let start_seq = self.next_seq;
 
-        let end_seq = u64::try_from(ops.len())
-            .ok()
-            .and_then(|len| start_seq.checked_add(len))
+        let end_seq = start_seq
+            .checked_add(ops.len().to_u64())
             .ok_or_else(|| io::Error::other("sequence number overflowed"))?;
 
         let entries = (start_seq..end_seq)

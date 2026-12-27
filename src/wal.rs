@@ -2,6 +2,7 @@ use {
     crate::{
         LeNum as _, WithChecksum as _, compare_checksums,
         framing::{self, Entry},
+        infallible::{U64ToUsize as _, UsizeToU64 as _},
     },
     itertools::Itertools as _,
     std::{
@@ -87,19 +88,9 @@ impl Wal {
     /// Appends `entries` as a single record and `fsync`s it before returning, so the whole group is
     /// durable together or not at all.
     pub(crate) fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
-        let num_ops = u64::try_from(entries.len())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-
-        let framed_ops = entries
-            .iter()
-            .map(Entry::framed_bytes)
-            .try_collect::<_, Vec<_>, _>()?
-            .into_iter()
-            .flatten();
-
         let record = iter::once(FORMAT_VERSION)
-            .chain(num_ops.to_le_bytes())
-            .chain(framed_ops)
+            .chain(entries.len().to_u64().to_le_bytes())
+            .chain(entries.iter().flat_map(Entry::framed_bytes))
             .collect_vec()
             .with_checksum();
 
@@ -127,11 +118,7 @@ impl Wal {
             crc32c::crc32c_append(crc32c::crc32c(&[version]), &num_ops.to_le_bytes());
 
         let entries = iter::repeat_with(|| framing::read_entry(&mut self.file, &mut checksum))
-            .take(
-                num_ops
-                    .try_into()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-            )
+            .take(num_ops.to_usize())
             .try_collect()?;
 
         compare_checksums(u32::read_from(&mut self.file)?, checksum, "WAL")?;
@@ -234,8 +221,7 @@ mod tests {
 
             wal.append(&batch)?;
 
-            let record_end = usize::try_from(fs::metadata(&path)?.len())
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let record_end = fs::metadata(&path)?.len().to_usize();
 
             boundaries.push((record_end, expected.clone()));
         }

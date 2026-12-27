@@ -11,7 +11,8 @@ DoodlebugDB is an embedded, persistent, ordered key-value store, built as a log-
 2. [Guarantees](#guarantees)
 3. [Architecture](#architecture)
 4. [Current Limitations](#current-limitations)
-5. [Development and CI](#development-and-ci)
+5. [Platform Support](#platform-support)
+6. [Development and CI](#development-and-ci)
 
 ## Usage
 
@@ -76,13 +77,20 @@ The on-disk formats are documented on the [`Wal`](src/wal.rs) and [`SsTable`](sr
 - A single lock covers the whole store, so flushes and compactions block all reads and writes.
 - Compaction always merges every table into one, holding all of their entries in memory while it does.
 - `scan` collects its results in memory rather than streaming them.
-- Unix only. Durability relies on POSIX directory `fsync` for durable renames and removals, and table reads use positional reads (`pread`) so they can share a file handle without a lock.
 - No snapshots or transactions yet.
+
+## Platform Support
+
+DoodlebugDB supports only 64-bit Unix and will fail to compile for other targets.
+
+- The Unix requirement is because durability relies on POSIX directory `fsync` for durable renames and removals, and table reads use positional reads (`pread`) so they can share a file handle without a lock.
+- The 64-bit requirement is because lengths and counts are stored on disk as `u64`, so a 64-bit `usize` (pointer size) guarantees that converting them for in-memory use never fails or truncates.
 
 ## Development and CI
 
 ### Prerequisites
 
+- A 64-bit Unix system (see [Platform Support](#platform-support) for reasoning)
 - If using [Nix](https://github.com/NixOS/nix), the flake provides the toolchain.
 - If not using Nix, install:
   - The [Rust toolchain](https://rust-lang.org/tools/install/)

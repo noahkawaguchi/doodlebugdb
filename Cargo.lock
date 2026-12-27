@@ -28,9 +28,16 @@ name = "doodlebugdb"
 version = "0.1.0"
 dependencies = [
  "crc32c",
+ "easy-ext",
  "itertools",
  "tempfile",
 ]
+
+[[package]]
+name = "easy-ext"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8072bec12b909b65aec01fa6518f387cfbf3427d4475409ad622898cd347522c"
 
 [[package]]
 name = "either"
