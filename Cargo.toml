@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 crc32c    = "0.6.8"
+easy-ext  = "1.0.3"
 itertools = "0.16.0"
 
 [dev-dependencies]

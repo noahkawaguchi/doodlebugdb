@@ -1,5 +1,5 @@
 use {
-    crate::{LeNum as _, Mutate as _},
+    crate::{LeNum as _, Mutate as _, ensure, infallible::UsizeToU64 as _},
     std::{
         io::{self, Read},
         iter,
@@ -34,15 +34,15 @@ impl Op {
 
     /// Creates an iterator over the bytes of the tag, the length-prefixed key, and if `Put`, the
     /// length-prefixed value.
-    fn framed_bytes(&self) -> io::Result<impl Iterator<Item = u8>> {
+    fn framed_bytes(&self) -> impl Iterator<Item = u8> {
         let (tag, key, maybe_value_bytes) = match self {
-            Self::Put(key, value) => (PUT, key, Some(len_prefixed(value)?)),
+            Self::Put(key, value) => (PUT, key, Some(len_prefixed(value))),
             Self::Delete(key) => (DELETE, key, None),
         };
 
-        Ok(iter::once(tag)
-            .chain(len_prefixed(key)?)
-            .chain(maybe_value_bytes.into_iter().flatten()))
+        iter::once(tag)
+            .chain(len_prefixed(key))
+            .chain(maybe_value_bytes.into_iter().flatten())
     }
 }
 
@@ -61,10 +61,11 @@ impl Entry {
     pub(crate) fn key(&self) -> &[u8] { self.op.key() }
 
     /// Creates an iterator over the bytes of the sequence number followed by the framed op.
-    pub(crate) fn framed_bytes(&self) -> io::Result<impl Iterator<Item = u8>> {
-        self.op
-            .framed_bytes()
-            .map(|op_bytes| self.seq.to_le_bytes().into_iter().chain(op_bytes))
+    pub(crate) fn framed_bytes(&self) -> impl Iterator<Item = u8> {
+        self.seq
+            .to_le_bytes()
+            .into_iter()
+            .chain(self.op.framed_bytes())
     }
 }
 
@@ -111,22 +112,75 @@ pub(crate) fn read_entry(reader: &mut impl Read, checksum: &mut u32) -> io::Resu
 
 /// Reads a length-prefixed frame, folding its bytes into `checksum`.
 pub(crate) fn read_frame(reader: &mut impl Read, checksum: &mut u32) -> io::Result<Vec<u8>> {
-    let len = u32::read_from(reader)?;
+    let len = u64::read_from(reader)?;
     *checksum = crc32c::crc32c_append(*checksum, &len.to_le_bytes());
 
-    let len_usize = len
-        .try_into()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    // The length hasn't been verified against a checksum yet, so it could be corrupted. Grow the
+    // buffer as bytes are read instead of allocating the claimed length up front.
+    let mut frame = reader.take(len);
+    let buf = Vec::new().try_mutate(|b| frame.read_to_end(b).map(|_| ()))?;
 
-    let buf = vec![0u8; len_usize].try_mutate(|b| reader.read_exact(b))?;
+    // Reading to the end stops at EOF without an error, so check for any bytes still missing
+    ensure(frame.limit() == 0, || {
+        io::Error::new(io::ErrorKind::UnexpectedEof, "data shorter than claimed length")
+    })?;
+
     *checksum = crc32c::crc32c_append(*checksum, &buf);
 
     Ok(buf)
 }
 
 /// Creates an iterator over the length of `bytes` followed by `bytes` itself.
-pub(crate) fn len_prefixed(bytes: &[u8]) -> io::Result<impl Iterator<Item = u8>> {
-    u32::try_from(bytes.len())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
-        .map(|len| len.to_le_bytes().into_iter().chain(bytes.iter().copied()))
+pub(crate) fn len_prefixed(bytes: &[u8]) -> impl Iterator<Item = u8> {
+    bytes
+        .len()
+        .to_u64()
+        .to_le_bytes()
+        .into_iter()
+        .chain(bytes.iter().copied())
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, std::assert_matches};
+
+    /// Wraps a reader, recording the size of the largest buffer it was asked to fill.
+    struct RequestRecorder<R> {
+        inner: R,
+        largest_request: usize,
+    }
+
+    impl<R: Read> Read for RequestRecorder<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.largest_request = self.largest_request.max(buf.len());
+            self.inner.read(buf)
+        }
+    }
+
+    #[test]
+    fn reading_a_frame_with_an_inflated_len_does_not_request_the_claimed_len() {
+        /// Far more than the bytes that follow it, but small enough to be harmless if allocated.
+        const CLAIMED_LEN: u64 = 64 * 1024 * 1024;
+        const CLAIMED_LEN_BYTES: [u8; size_of::<u64>()] = CLAIMED_LEN.to_le_bytes();
+
+        /// Generous enough to not depend on exactly how the buffer grows.
+        const REQUEST_LIMIT: usize = 64 * 1024;
+
+        let mut reader = RequestRecorder {
+            // Only 5 bytes after the length
+            inner: CLAIMED_LEN_BYTES.as_slice().chain(b"short".as_slice()),
+            largest_request: 0,
+        };
+
+        assert_matches!(
+            read_frame(&mut reader, &mut 0),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && e.to_string().contains("shorter")
+        );
+
+        assert!(
+            reader.largest_request <= REQUEST_LIMIT,
+            "requested {} bytes at once",
+            reader.largest_request
+        );
+    }
 }

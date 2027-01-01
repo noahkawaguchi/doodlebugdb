@@ -2,6 +2,7 @@ use {
     crate::{
         LeNum as _, WithChecksum as _, compare_checksums,
         framing::{self, Entry},
+        infallible::{U64ToUsize as _, UsizeToU64 as _},
     },
     itertools::Itertools as _,
     std::{
@@ -13,19 +14,21 @@ use {
     },
 };
 
-const RECORD: u8 = 1;
+/// Written at the start of every record. Bumped whenever the record or entry format changes, so a
+/// log in another format is rejected clearly rather than misparsed.
+const FORMAT_VERSION: u8 = 2;
 
 /// An append-only, `fsync`'d log of atomic groups of `put`/`delete` operations.
 ///
 /// Every record is a group of one or more operations written and synced to disk as a unit before
 /// applying it in memory. On replay, if the tail of the log is torn, the incomplete trailing record
-/// is discarded, not partially applied. If a complete record's checksum doesn't match its contents,
-/// replay fails with an error.
+/// is discarded, not partially applied. If a record has an unsupported format version, or if a
+/// complete record's checksum doesn't match its contents, replay fails with an error.
 ///
-/// - Record framing: `[tag: u8][num_ops: u32][entry]*num_ops[checksum: u32]`
-///   - Entry framing: `[seq: u64][tag: u8][key_len: u32][key][value_len: u32][value]`
+/// - Record framing: `[version: u8][num_ops: u64][entry]*num_ops[checksum: u32]`
+///   - Entry framing: `[seq: u64][tag: u8][key_len: u64][key][value_len: u64][value]`
 ///     - Delete entries omit the value fields
-/// - `checksum` is the CRC-32C of every byte of the record from `tag` through the last op
+/// - `checksum` is the CRC-32C of every byte of the record from `version` through the last op
 /// - All scalars are little endian
 pub(crate) struct Wal {
     file: File,
@@ -48,22 +51,25 @@ impl Wal {
     /// the older source correctly. Meant to be called once, right after `open`.
     pub(crate) fn replay(&mut self) -> io::Result<BTreeMap<Vec<u8>, Entry>> {
         iter::from_fn(|| {
-            let mut tag = [0u8; 1];
+            let mut version = [0u8; 1];
 
-            match self.file.read(&mut tag) {
+            match self.file.read(&mut version) {
                 Err(e) => return Some(Err(e)),
                 Ok(0) => return None,
                 Ok(_) => {}
             }
 
-            if tag[0] != RECORD {
+            if version[0] != FORMAT_VERSION {
                 return Some(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("unknown WAL record tag: {}", tag[0]),
+                    format!(
+                        "unsupported WAL format version: expected {FORMAT_VERSION}, got {}",
+                        version[0]
+                    ),
                 )));
             }
 
-            match self.read_record_body(tag[0]) {
+            match self.read_record_body(version[0]) {
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => None,
                 Err(e) => Some(Err(e)),
                 Ok(ops) => Some(Ok(ops)),
@@ -82,19 +88,9 @@ impl Wal {
     /// Appends `entries` as a single record and `fsync`s it before returning, so the whole group is
     /// durable together or not at all.
     pub(crate) fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
-        let num_ops = u32::try_from(entries.len())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-
-        let framed_ops = entries
-            .iter()
-            .map(Entry::framed_bytes)
-            .try_collect::<_, Vec<_>, _>()?
-            .into_iter()
-            .flatten();
-
-        let record = iter::once(RECORD)
-            .chain(num_ops.to_le_bytes())
-            .chain(framed_ops)
+        let record = iter::once(FORMAT_VERSION)
+            .chain(entries.len().to_u64().to_le_bytes())
+            .chain(entries.iter().flat_map(Entry::framed_bytes))
             .collect_vec()
             .with_checksum();
 
@@ -113,19 +109,16 @@ impl Wal {
         self.file.sync_data()
     }
 
-    /// Reads the rest of a record after its leading tag, including the op count, that many entries,
-    /// and the trailing checksum. Verifies the checksum against everything read (including `tag`)
-    /// before the entries are returned.
-    fn read_record_body(&mut self, tag: u8) -> io::Result<Vec<Entry>> {
-        let num_ops = u32::read_from(&mut self.file)?;
-        let mut checksum = crc32c::crc32c_append(crc32c::crc32c(&[tag]), &num_ops.to_le_bytes());
+    /// Reads the rest of a record after its leading format version, including the op count, that
+    /// many entries, and the trailing checksum. Verifies the checksum against everything read
+    /// (including `version`) before the entries are returned.
+    fn read_record_body(&mut self, version: u8) -> io::Result<Vec<Entry>> {
+        let num_ops = u64::read_from(&mut self.file)?;
+        let mut checksum =
+            crc32c::crc32c_append(crc32c::crc32c(&[version]), &num_ops.to_le_bytes());
 
         let entries = iter::repeat_with(|| framing::read_entry(&mut self.file, &mut checksum))
-            .take(
-                num_ops
-                    .try_into()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-            )
+            .take(num_ops.to_usize())
             .try_collect()?;
 
         compare_checksums(u32::read_from(&mut self.file)?, checksum, "WAL")?;
@@ -228,8 +221,7 @@ mod tests {
 
             wal.append(&batch)?;
 
-            let record_end = usize::try_from(fs::metadata(&path)?.len())
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let record_end = fs::metadata(&path)?.len().to_usize();
 
             boundaries.push((record_end, expected.clone()));
         }
@@ -291,6 +283,29 @@ mod tests {
     }
 
     #[test]
+    fn replay_rejects_an_unsupported_version() -> io::Result<()> {
+        let (_dir, path) = open_temp()?;
+        Wal::open(&path)?.append(&[Entry::put(0, b"a", b"1")])?;
+
+        // The checksum is now stale too, so this also ensures that the version is checked first
+        fs::write(
+            &path,
+            fs::read(&path)?.mutate(|bytes| {
+                if let Some(version) = bytes.first_mut() {
+                    *version = u8::MAX;
+                }
+            }),
+        )?;
+
+        assert_matches!(
+            Wal::open(&path)?.replay(),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("version")
+        );
+
+        Ok(())
+    }
+
+    #[test]
     fn inflated_value_len_running_past_eof_is_silently_treated_as_torn_tail() -> io::Result<()> {
         // The corrupted length claims far more bytes than are left in the file, so reading it
         // runs past the true EOF. That looks the same to the reader as a torn write from a crash,
@@ -299,9 +314,16 @@ mod tests {
         // inherent limitation of record-oriented WALs. The checksum only catches corruption that
         // leaves a record's length fields intact.
 
-        /// Byte offset of the first op's `value_len` field within the record:
-        /// tag (1) + `num_ops` (4) + seq (8) + op tag (1) + `key_len` (4) + key (b"a", 1 byte) = 19
-        const VALUE_LEN_OFFSET: usize = 1 + 4 + 8 + 1 + 4 + 1;
+        /// Byte offset of the first op's `value_len` field within the record.
+        #[rustfmt::skip]
+        const VALUE_LEN_OFFSET: usize
+            = size_of::<u8>()  // `version`
+            + size_of::<u64>() // `num_ops`
+            + size_of::<u64>() // `seq`
+            + size_of::<u8>()  // `tag`
+            + size_of::<u64>() // `key_len`
+            + b"a".len()       // `key`
+            ;
 
         let (_dir, path) = open_temp()?;
 
@@ -312,7 +334,7 @@ mod tests {
         let mut bytes = fs::read(&path)?;
 
         let field = bytes
-            .get_mut(VALUE_LEN_OFFSET..VALUE_LEN_OFFSET + size_of::<u32>())
+            .get_mut(VALUE_LEN_OFFSET..VALUE_LEN_OFFSET + size_of::<u64>())
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -320,9 +342,9 @@ mod tests {
                 )
             })?;
 
-        // Comfortably larger than the whole file, but small enough that the resulting read doesn't
-        // attempt a roughly 4 GB allocation before reaching EOF like `u32::MAX` would
-        for (byte, corrupted) in field.iter_mut().zip(10_000u32.to_le_bytes()) {
+        // The largest possible length is safe to use here because the buffer for a frame only grows
+        // as bytes are actually read, regardless of the length claimed
+        for (byte, corrupted) in field.iter_mut().zip(u64::MAX.to_le_bytes()) {
             *byte = corrupted;
         }
 
