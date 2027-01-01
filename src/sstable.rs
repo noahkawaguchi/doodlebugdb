@@ -1,10 +1,10 @@
 use {
     crate::{
-        LeNum as _, Mutate as _, WithChecksum as _, compare_checksums, ensure,
-        framing::{self, Entry},
+        LeNum as _, Mutate as _, ParentDir as _, VecU8WithChecksum as _, compare_checksums, ensure,
+        framing::{self, Entry, ReadFrame as _},
         infallible::{U64ToUsize as _, UsizeToU64 as _},
-        sync_parent_dir,
     },
+    easy_ext::ext,
     itertools::Itertools as _,
     std::{
         error::Error,
@@ -136,7 +136,7 @@ impl SsTable {
 
         // The rename is atomic, but only durable once the parent directory is fsync'd
         fs::rename(&tmp_path, path.as_ref())?;
-        sync_parent_dir(path.as_ref())
+        path.as_ref().sync_parent_dir()
     }
 
     /// Opens the table at `path`, reading and verifying its footer and index. Data blocks are left
@@ -155,8 +155,16 @@ impl SsTable {
             .checked_sub(FOOTER_LEN.to_u64())
             .ok_or_else(|| invalid_data("SSTable is too short to contain a footer"))?;
 
-        let footer = Footer::parse(&read_at(&file, footer_offset, FOOTER_LEN, "SSTable footer")?)?;
-        let index = footer.read_index(&file)?;
+        let footer = file
+            .read_expected_len_at(footer_offset, FOOTER_LEN, "SSTable footer")
+            .and_then(|bytes| Footer::parse(&bytes))?;
+
+        let index = file.read_checksummed(
+            footer.index_offset,
+            footer.index_len,
+            "SSTable index",
+            BlockHandle::read,
+        )?;
 
         Ok(Self { path: path.as_ref().to_path_buf(), file, index, max_seq: footer.max_seq })
     }
@@ -246,7 +254,7 @@ impl BlockHandle {
 
     /// Reads a single handle, folding its bytes into `checksum`.
     fn read(reader: &mut impl Read, checksum: &mut u32) -> io::Result<Self> {
-        let last_key = framing::read_frame(reader, checksum)?;
+        let last_key = reader.read_frame(checksum)?;
 
         let offset = u64::read_from(reader)?;
         *checksum = crc32c::crc32c_append(*checksum, &offset.to_le_bytes());
@@ -261,7 +269,7 @@ impl BlockHandle {
     /// last entry's key matches the handle's.
     fn read_block(&self, file: &File) -> io::Result<Vec<Entry>> {
         let entries =
-            read_checksummed(file, self.offset, self.len, "SSTable block", framing::read_entry)?;
+            file.read_checksummed(self.offset, self.len, "SSTable block", Entry::read_from)?;
 
         // Lookups will rely on the index to decide which block could hold a key, so the index must
         // agree with what each block actually holds
@@ -339,75 +347,68 @@ impl Footer {
 
         Ok(Self { index_offset, index_len, max_seq })
     }
-
-    /// Reads, verifies, and parses the index block this footer points to within `file`.
-    fn read_index(&self, file: &File) -> io::Result<Vec<BlockHandle>> {
-        read_checksummed(
-            file,
-            self.index_offset,
-            self.index_len,
-            "SSTable index",
-            BlockHandle::read,
-        )
-    }
 }
 
-/// Reads items with `read_item` from the `len` bytes of `file` starting at `offset` until only
-/// their trailing checksum is left, then verifies that checksum against every byte read. Since the
-/// items to read should be complete, running out of bytes partway through an item means a length
-/// field is corrupted, so that is reported as `InvalidData` rather than an `UnexpectedEof`.
-fn read_checksummed<T>(
-    file: &File,
-    offset: u64,
-    len: u64,
-    location: &str,
-    mut read_item: impl FnMut(&mut Cursor<Vec<u8>>, &mut u32) -> io::Result<T>,
-) -> io::Result<Vec<T>> {
-    let bytes = read_at(file, offset, len.to_usize(), location)?;
+#[ext]
+impl File {
+    /// Reads items with `read_item` from the `len` bytes of `file` starting at `offset` until only
+    /// their trailing checksum is left, then verifies that checksum against every byte read. Since
+    /// the items to read should be complete, running out of bytes partway through an item means a
+    /// length field is corrupted, so that is reported as `InvalidData` rather than an
+    /// `UnexpectedEof`.
+    fn read_checksummed<T>(
+        &self,
+        offset: u64,
+        len: u64,
+        location: &str,
+        mut read_item: impl FnMut(&mut Cursor<Vec<u8>>, &mut u32) -> io::Result<T>,
+    ) -> io::Result<Vec<T>> {
+        let bytes = self.read_expected_len_at(offset, len.to_usize(), location)?;
 
-    let payload_len = bytes
-        .len()
-        .checked_sub(CHECKSUM_LEN)
-        .ok_or_else(|| invalid_data(format!("{location} is too short to contain a checksum")))
-        .map(usize::to_u64)?;
+        let payload_len = bytes
+            .len()
+            .checked_sub(CHECKSUM_LEN)
+            .ok_or_else(|| invalid_data(format!("{location} is too short to contain a checksum")))
+            .map(usize::to_u64)?;
 
-    let mut cursor = Cursor::new(bytes);
-    let mut checksum = 0u32;
+        let mut cursor = Cursor::new(bytes);
+        let mut checksum = 0u32;
 
-    iter::from_fn(|| {
-        (cursor.position() < payload_len).then(|| read_item(&mut cursor, &mut checksum))
-    })
-    .try_collect()
-    .and_then(|items| {
-        compare_checksums(u32::read_from(&mut cursor)?, checksum, location).map(|()| items)
-    })
-    .map_err(|e| {
-        if e.kind() == io::ErrorKind::UnexpectedEof {
-            invalid_data(format!("{location} has a corrupted length field"))
-        } else {
-            e
-        }
-    })
-}
-
-/// Reads the `len` bytes of `file` starting at `offset`, without moving any shared file cursor, so
-/// concurrent reads of the same table don't interfere with each other.
-///
-/// # Errors
-///
-/// Returns error if the read fails. This includes reaching EOF before reading `len` bytes, which is
-/// returned as `InvalidData` rather than `UnexpectedEof` because that means the length is
-/// incorrect.
-fn read_at(file: &File, offset: u64, len: usize, location: &str) -> io::Result<Vec<u8>> {
-    vec![0u8; len]
-        .try_mutate(|buf| file.read_exact_at(buf, offset))
+        iter::from_fn(|| {
+            (cursor.position() < payload_len).then(|| read_item(&mut cursor, &mut checksum))
+        })
+        .try_collect()
+        .and_then(|items| {
+            compare_checksums(u32::read_from(&mut cursor)?, checksum, location).map(|()| items)
+        })
         .map_err(|e| {
             if e.kind() == io::ErrorKind::UnexpectedEof {
-                invalid_data(format!("{location} extends past the end of the file"))
+                invalid_data(format!("{location} has a corrupted length field"))
             } else {
                 e
             }
         })
+    }
+
+    /// Reads the `len` bytes of `file` starting at `offset`, without moving any shared file cursor,
+    /// so concurrent reads of the same table don't interfere with each other.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the read fails. This includes reaching EOF before reading `len` bytes,
+    /// which is returned as `InvalidData` rather than `UnexpectedEof` because that means the length
+    /// is incorrect.
+    fn read_expected_len_at(&self, offset: u64, len: usize, location: &str) -> io::Result<Vec<u8>> {
+        vec![0u8; len]
+            .try_mutate(|buf| self.read_exact_at(buf, offset))
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    invalid_data(format!("{location} extends past the end of the file"))
+                } else {
+                    e
+                }
+            })
+    }
 }
 
 fn invalid_data(error: impl Into<Box<dyn Error + Send + Sync>>) -> io::Error {

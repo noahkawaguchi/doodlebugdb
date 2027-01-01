@@ -1,5 +1,6 @@
 use {
     crate::{LeNum as _, Mutate as _, ensure, infallible::UsizeToU64 as _},
+    easy_ext::ext,
     std::{
         io::{self, Read},
         iter,
@@ -67,6 +68,36 @@ impl Entry {
             .into_iter()
             .chain(self.op.framed_bytes())
     }
+
+    /// Reads a single entry (sequence number followed by a tagged op), folding its bytes into
+    /// `checksum`.
+    pub(crate) fn read_from(reader: &mut impl Read, checksum: &mut u32) -> io::Result<Self> {
+        let seq = u64::read_from(reader)?;
+        *checksum = crc32c::crc32c_append(*checksum, &seq.to_le_bytes());
+
+        let tag = [0u8; 1].try_mutate(|t| reader.read_exact(t))?;
+        *checksum = crc32c::crc32c_append(*checksum, &tag);
+
+        let key = reader.read_frame(checksum)?;
+
+        let op = match tag[0] {
+            PUT => {
+                let value = reader.read_frame(checksum)?;
+                Op::Put(key, value)
+            }
+
+            DELETE => Op::Delete(key),
+
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unknown op tag: {other}"),
+                ));
+            }
+        };
+
+        Ok(Self { seq, op })
+    }
 }
 
 #[cfg(test)]
@@ -80,54 +111,27 @@ impl Entry {
     }
 }
 
-/// Reads a single entry (sequence number followed by a tagged op), folding its bytes into
-/// `checksum`.
-pub(crate) fn read_entry(reader: &mut impl Read, checksum: &mut u32) -> io::Result<Entry> {
-    let seq = u64::read_from(reader)?;
-    *checksum = crc32c::crc32c_append(*checksum, &seq.to_le_bytes());
+#[ext(ReadFrame)]
+pub(crate) impl<R: Read> R {
+    /// Reads a length-prefixed frame, folding its bytes into `checksum`.
+    fn read_frame(&mut self, checksum: &mut u32) -> io::Result<Vec<u8>> {
+        let len = u64::read_from(self)?;
+        *checksum = crc32c::crc32c_append(*checksum, &len.to_le_bytes());
 
-    let tag = [0u8; 1].try_mutate(|t| reader.read_exact(t))?;
-    *checksum = crc32c::crc32c_append(*checksum, &tag);
+        // The length hasn't been verified against a checksum yet, so it could be corrupted. Grow
+        // the buffer as bytes are read instead of allocating the claimed length up front.
+        let mut frame = self.take(len);
+        let buf = Vec::new().try_mutate(|b| frame.read_to_end(b).map(|_| ()))?;
 
-    let key = read_frame(reader, checksum)?;
+        // Reading to the end stops at EOF without an error, so check for any bytes still missing
+        ensure(frame.limit() == 0, || {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "data shorter than claimed length")
+        })?;
 
-    let op = match tag[0] {
-        PUT => {
-            let value = read_frame(reader, checksum)?;
-            Op::Put(key, value)
-        }
+        *checksum = crc32c::crc32c_append(*checksum, &buf);
 
-        DELETE => Op::Delete(key),
-
-        other => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unknown op tag: {other}"),
-            ));
-        }
-    };
-
-    Ok(Entry { seq, op })
-}
-
-/// Reads a length-prefixed frame, folding its bytes into `checksum`.
-pub(crate) fn read_frame(reader: &mut impl Read, checksum: &mut u32) -> io::Result<Vec<u8>> {
-    let len = u64::read_from(reader)?;
-    *checksum = crc32c::crc32c_append(*checksum, &len.to_le_bytes());
-
-    // The length hasn't been verified against a checksum yet, so it could be corrupted. Grow the
-    // buffer as bytes are read instead of allocating the claimed length up front.
-    let mut frame = reader.take(len);
-    let buf = Vec::new().try_mutate(|b| frame.read_to_end(b).map(|_| ()))?;
-
-    // Reading to the end stops at EOF without an error, so check for any bytes still missing
-    ensure(frame.limit() == 0, || {
-        io::Error::new(io::ErrorKind::UnexpectedEof, "data shorter than claimed length")
-    })?;
-
-    *checksum = crc32c::crc32c_append(*checksum, &buf);
-
-    Ok(buf)
+        Ok(buf)
+    }
 }
 
 /// Creates an iterator over the length of `bytes` followed by `bytes` itself.
@@ -173,7 +177,7 @@ mod tests {
         };
 
         assert_matches!(
-            read_frame(&mut reader, &mut 0),
+            reader.read_frame(&mut 0),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && e.to_string().contains("shorter")
         );
 

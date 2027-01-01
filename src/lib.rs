@@ -9,7 +9,10 @@ mod sstable;
 mod store;
 mod wal;
 
-use std::{fs::File, io, path::Path};
+use {
+    easy_ext::ext,
+    std::{fs::File, io, path::Path},
+};
 
 /// Runs the README's code blocks as doctests so its examples can't drift from the API.
 #[doc = include_str!("../README.md")]
@@ -21,18 +24,21 @@ struct ReadmeDoctests;
 /// Returns `Err` by evaluating `f` if `cond` is `false`.
 fn ensure<E>(cond: bool, f: impl FnOnce() -> E) -> Result<(), E> { cond.ok_or_else(f) }
 
-/// Returns the directory containing `path`, treating a bare filename as being in the current
-/// directory.
-fn parent_dir(path: &Path) -> &Path {
-    match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
+#[ext(ParentDir)]
+impl Path {
+    /// Returns the directory containing `self`, treating a bare filename as being in the current
+    /// directory (unlike `std::path::Path::parent()`, which returns an empty path).
+    fn parent_dir(&self) -> &Self {
+        match self.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Self::new("."),
+        }
     }
-}
 
-/// `fsync`s the directory containing `path`, so that creating, renaming, or removing the file at
-/// `path` is durable once this returns.
-fn sync_parent_dir(path: &Path) -> io::Result<()> { File::open(parent_dir(path))?.sync_all() }
+    /// `fsync`s the directory containing `self`, so that creating, renaming, or removing the file
+    /// at `self` is durable once this returns.
+    fn sync_parent_dir(&self) -> io::Result<()> { File::open(self.parent_dir())?.sync_all() }
+}
 
 /// Numeric types that can be decoded from little-endian bytes.
 trait LeNum: Sized {
@@ -72,12 +78,9 @@ fn compare_checksums(expected: u32, actual: u32, location: &str) -> io::Result<(
     })
 }
 
-trait WithChecksum {
+#[ext(VecU8WithChecksum)]
+impl Vec<u8> {
     /// Returns `self` with its CRC appended.
-    fn with_checksum(self) -> Self;
-}
-
-impl WithChecksum for Vec<u8> {
     fn with_checksum(mut self) -> Self {
         self.extend_from_slice(&crc32c::crc32c(&self).to_le_bytes());
         self
@@ -86,7 +89,8 @@ impl WithChecksum for Vec<u8> {
 
 /// Facilitates isolated mutability during setup or in pipelines, then immutability in the
 /// surrounding scope, without using any intermediate bindings or scopes.
-trait Mutate: Sized {
+#[ext(Mutate)]
+impl<T: Sized> T {
     /// Applies `f` to `self` and returns the mutated `self`, allowing the binding to be immutable
     /// in the surrounding scope.
     fn mutate(mut self, f: impl FnOnce(&mut Self)) -> Self {
@@ -100,5 +104,3 @@ trait Mutate: Sized {
         f(&mut self).map(|()| self)
     }
 }
-
-impl<T> Mutate for T {}

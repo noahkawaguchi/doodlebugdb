@@ -1,7 +1,7 @@
 use {
     crate::{
-        LeNum as _, WithChecksum as _, compare_checksums,
-        framing::{self, Entry},
+        LeNum as _, VecU8WithChecksum as _, compare_checksums,
+        framing::Entry,
         infallible::{U64ToUsize as _, UsizeToU64 as _},
     },
     itertools::Itertools as _,
@@ -117,7 +117,7 @@ impl Wal {
         let mut checksum =
             crc32c::crc32c_append(crc32c::crc32c(&[version]), &num_ops.to_le_bytes());
 
-        let entries = iter::repeat_with(|| framing::read_entry(&mut self.file, &mut checksum))
+        let entries = iter::repeat_with(|| Entry::read_from(&mut self.file, &mut checksum))
             .take(num_ops.to_usize())
             .try_collect()?;
 

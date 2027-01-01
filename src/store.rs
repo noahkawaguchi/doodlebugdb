@@ -1,11 +1,9 @@
 use {
     crate::{
-        Mutate as _,
+        Mutate as _, ParentDir as _,
         framing::{Entry, Op},
         infallible::UsizeToU64 as _,
-        parent_dir,
         sstable::SsTable,
-        sync_parent_dir,
         wal::Wal,
     },
     itertools::Itertools as _,
@@ -152,7 +150,7 @@ impl Store {
         // stale entry still sitting in that table.
         let map = wal.replay()?;
 
-        let sstable_paths = find_sstable_paths(path.as_ref())?;
+        let sstable_paths = Self::find_sstable_paths(path.as_ref())?;
 
         let next_sstable_id = sstable_paths
             .last()
@@ -362,7 +360,7 @@ impl Store {
         // change to the table set as a single atomic record would make unnecessary.
         for old in &inner.sstables {
             fs::remove_file(old.path())?;
-            sync_parent_dir(old.path())?;
+            old.path().sync_parent_dir()?;
         }
 
         inner.sstables = compacted.into_iter().collect();
@@ -370,58 +368,61 @@ impl Store {
 
         Ok(())
     }
+
+    /// Finds every SSTable left over from a prior run for the store at `base_path`, i.e. every
+    /// sibling file named `<base_path>.sst.<id>`, sorted oldest (lowest ID) first.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if `base_path` has no file name, if its file name isn't valid UTF-8, or if the
+    /// store's directory can't be read.
+    fn find_sstable_paths(base_path: &Path) -> io::Result<Vec<(usize, PathBuf)>> {
+        let prefix = format!(
+            "{}.sst.",
+            base_path
+                .file_name()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("store path has no file name: {}", base_path.display()),
+                    )
+                })?
+                .to_str()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "store path's file name is not valid UTF-8: {}",
+                            base_path.display()
+                        ),
+                    )
+                })?
+        );
+
+        fs::read_dir(base_path.parent_dir())?
+            .map(|entry_res| entry_res.map(|entry| entry.path()))
+            .filter_map(|path_res| {
+                path_res
+                    .map(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .and_then(|name| name.strip_prefix(&prefix))
+                            .and_then(|id| id.parse().ok())
+                            .map(|id| (id, path))
+                    })
+                    .transpose()
+            })
+            .try_collect()
+            .map(|found: Vec<_>| {
+                found
+                    .into_iter()
+                    .sorted_unstable_by_key(|(id, _)| *id)
+                    .collect()
+            })
+    }
 }
 
 fn poisoned<T>(_: PoisonError<T>) -> io::Error { io::Error::other("lock poisoned") }
-
-/// Finds every SSTable left over from a prior run for the store at `base_path`, i.e. every sibling
-/// file named `<base_path>.sst.<id>`, sorted oldest (lowest ID) first.
-///
-/// # Errors
-///
-/// Returns `Err` if `base_path` has no file name, if its file name isn't valid UTF-8, or if the
-/// store's directory can't be read.
-fn find_sstable_paths(base_path: &Path) -> io::Result<Vec<(usize, PathBuf)>> {
-    let prefix = format!(
-        "{}.sst.",
-        base_path
-            .file_name()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("store path has no file name: {}", base_path.display()),
-                )
-            })?
-            .to_str()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("store path's file name is not valid UTF-8: {}", base_path.display()),
-                )
-            })?
-    );
-
-    fs::read_dir(parent_dir(base_path))?
-        .map(|entry_res| entry_res.map(|entry| entry.path()))
-        .filter_map(|path_res| {
-            path_res
-                .map(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .and_then(|name| name.strip_prefix(&prefix))
-                        .and_then(|id| id.parse().ok())
-                        .map(|id| (id, path))
-                })
-                .transpose()
-        })
-        .try_collect()
-        .map(|found: Vec<_>| {
-            found
-                .into_iter()
-                .sorted_unstable_by_key(|(id, _)| *id)
-                .collect()
-        })
-}
 
 #[cfg(test)]
 mod tests {
