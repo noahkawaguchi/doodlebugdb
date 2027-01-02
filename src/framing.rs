@@ -1,5 +1,5 @@
 use {
-    crate::{LeNum as _, Mutate as _, ensure, infallible::UsizeToU64 as _},
+    crate::{error::ensure, infallible::UsizeToU64 as _, mutate::Mutate as _, num_ext::LeNum as _},
     easy_ext::ext,
     std::{
         io::{self, Read},

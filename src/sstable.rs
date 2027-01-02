@@ -1,8 +1,12 @@
 use {
     crate::{
-        LeNum as _, Mutate as _, ParentDir as _, VecU8WithChecksum as _, compare_checksums, ensure,
+        checksum::{self, VecU8WithChecksum as _},
+        error::ensure,
         framing::{self, Entry, ReadFrame as _},
         infallible::{U64ToUsize as _, UsizeToU64 as _},
+        mutate::Mutate as _,
+        num_ext::LeNum as _,
+        path_ext::ParentDir as _,
     },
     easy_ext::ext,
     itertools::Itertools as _,
@@ -15,8 +19,6 @@ use {
         path::{Path, PathBuf},
     },
 };
-
-const CHECKSUM_LEN: usize = size_of::<u32>();
 
 /// A data block is closed once it holds at least this many bytes of entries, so a block can exceed
 /// it by up to one entry.
@@ -33,7 +35,7 @@ const FORMAT_VERSION: u16 = 2;
 /// The length of the footer's trailer: `version`, `checksum`, and `magic`. The trailer is laid out
 /// the same in every format version, so it can always be found at the end of the file and read
 /// before relying on anything else about the footer's layout.
-const FOOTER_TRAILER_LEN: usize = size_of::<u16>() + CHECKSUM_LEN + size_of::<u64>();
+const FOOTER_TRAILER_LEN: usize = size_of::<u16>() + checksum::LEN + size_of::<u64>();
 
 const _: () = assert!(FOOTER_TRAILER_LEN == 14, "trailer length must not change between versions");
 
@@ -339,7 +341,7 @@ impl Footer {
             .and_then(|footer| footer.get(..FOOTER_CHECKSUMMED_LEN))
             .ok_or_else(too_short)?;
 
-        compare_checksums(checksum, crc32c::crc32c(checksummed), "SSTable footer")?;
+        checksum::compare(checksum, crc32c::crc32c(checksummed), "SSTable footer")?;
 
         let index_offset = u64::read_from(&mut checksummed)?;
         let index_len = u64::read_from(&mut checksummed)?;
@@ -367,7 +369,7 @@ impl File {
 
         let payload_len = bytes
             .len()
-            .checked_sub(CHECKSUM_LEN)
+            .checked_sub(checksum::LEN)
             .ok_or_else(|| invalid_data(format!("{location} is too short to contain a checksum")))
             .map(usize::to_u64)?;
 
@@ -379,7 +381,7 @@ impl File {
         })
         .try_collect()
         .and_then(|items| {
-            compare_checksums(u32::read_from(&mut cursor)?, checksum, location).map(|()| items)
+            checksum::compare(u32::read_from(&mut cursor)?, checksum, location).map(|()| items)
         })
         .map_err(|e| {
             if e.kind() == io::ErrorKind::UnexpectedEof {
