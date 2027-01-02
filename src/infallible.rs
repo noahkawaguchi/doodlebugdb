@@ -10,7 +10,9 @@ const _: () = assert!(usize::BITS == u64::BITS, "only 64-bit targets supported")
 #[ext(UsizeToU64)]
 pub(crate) impl usize {
     /// Converts `self` to `u64`, guaranteed infallible by a compile error on platforms where the
-    /// conversion would be fallible.
+    /// conversion would be fallible. (It would only be fallible on targets where `usize` is more
+    /// than 64 bits, which don't currently exist, but a theoretical future 128-bit target would get
+    /// a compile error instead of silent truncation.)
     fn to_u64(self) -> u64 { self as u64 }
 }
 

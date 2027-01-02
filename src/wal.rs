@@ -1,8 +1,9 @@
 use {
     crate::{
-        LeNum as _, WithChecksum as _, compare_checksums,
-        framing::{self, Entry},
+        checksum::{self, VecU8WithChecksum as _},
+        framing::Entry,
         infallible::{U64ToUsize as _, UsizeToU64 as _},
+        num_ext::LeNum as _,
     },
     itertools::Itertools as _,
     std::{
@@ -117,11 +118,11 @@ impl Wal {
         let mut checksum =
             crc32c::crc32c_append(crc32c::crc32c(&[version]), &num_ops.to_le_bytes());
 
-        let entries = iter::repeat_with(|| framing::read_entry(&mut self.file, &mut checksum))
+        let entries = iter::repeat_with(|| Entry::read_from(&mut self.file, &mut checksum))
             .take(num_ops.to_usize())
             .try_collect()?;
 
-        compare_checksums(u32::read_from(&mut self.file)?, checksum, "WAL")?;
+        checksum::compare(u32::read_from(&mut self.file)?, checksum, "WAL")?;
 
         Ok(entries)
     }
@@ -131,11 +132,9 @@ impl Wal {
 mod tests {
     use {
         super::*,
-        crate::Mutate as _,
+        crate::mutate::Mutate as _,
         std::{assert_matches, fs, path::PathBuf},
     };
-
-    const CHECKSUM_LEN: usize = size_of::<u32>();
 
     fn open_temp() -> io::Result<(tempfile::TempDir, PathBuf)> {
         let dir = tempfile::tempdir()?;
@@ -267,7 +266,7 @@ mod tests {
         fs::write(
             &path,
             fs::read(&path)?.mutate(|bytes| {
-                let flip_at = bytes.len().saturating_sub(1 + CHECKSUM_LEN);
+                let flip_at = bytes.len().saturating_sub(1 + checksum::LEN);
                 if let Some(byte) = bytes.get_mut(flip_at) {
                     *byte ^= 0xFF;
                 }
